@@ -1,4 +1,4 @@
-"""Moteur d'entraînement PyTorch (AMP, channels_last, scheduler cosinus, DDP et checkpoints)."""
+"""Moteur d'entraînement PyTorch (AMP bfloat16/fp16 #important ça m'a fait planter des runs, channels_last, scheduler cosinus, DDP et checkpoints)."""
 
 from __future__ import annotations
 
@@ -103,12 +103,30 @@ class MarineTrainer(BaseTrainer):
         self.criterion = nn.CrossEntropyLoss(label_smoothing=config.label_smoothing)
         self.optimizer = torch.optim.AdamW(self._build_param_groups(), lr=config.lr)
         self.scheduler: torch.optim.lr_scheduler.LRScheduler | None = None
-        self.scaler = self.ctx.create_scaler()
+
+        self.use_bf16 = bool(
+            config.use_amp
+            and device_ctx.device.type == "cuda"
+            and torch.cuda.is_bf16_supported()
+        )
+        self.amp_dtype = torch.bfloat16 if self.use_bf16 else torch.float16
+        self.scaler = (
+            torch.amp.GradScaler("cuda", enabled=False)
+            if self.use_bf16
+            else self.ctx.create_scaler()
+        )
+
         self.tracker = ClassificationMetricTracker(num_classes=self.num_classes)
         model_prefix = getattr(model.config, "name", "cnn_rnn")
         self.ckpt_manager = CheckpointManager(config.checkpoints_dir, prefix=model_prefix)
         self.logger = ExperimentLogger(config.logs_dir, enabled=self.ctx.is_main_process)
         self.skipped_steps = 0
+
+    def _autocast_ctx(self):
+        """Retourne le contexte AMP en bfloat16 (si supporté) ou float16."""
+        if self.config.use_amp and self.ctx.device.type == "cuda":
+            return torch.amp.autocast("cuda", dtype=self.amp_dtype, enabled=True)
+        return self.ctx.autocast()
 
     def _build_param_groups(self) -> list[dict[str, Any]]:
         """Sépare les paramètres 2D+ (avec weight_decay) des biais et normalisations 1D (sans weight_decay)."""
@@ -158,27 +176,35 @@ class MarineTrainer(BaseTrainer):
             labels = labels.to(self.ctx.device, non_blocking=True)
         return images, labels
 
-    def _step_batch(self, images: torch.Tensor, labels: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, bool]:
-        """Exécute passe avant, rétro-propagation, écrêtage des gradients et mise à jour AdamW sans synchro CPU."""
+    def _step_batch(self, images: torch.Tensor, labels: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, float, bool]:
+        """Exécute passe avant, rétro-propagation, écrêtage des gradients et mise à jour AdamW."""
         self.optimizer.zero_grad(set_to_none=True)
 
-        with self.ctx.autocast():
+        with self._autocast_ctx():
             logits = self.model(images)
             loss = self.criterion(logits, labels)
 
-        # Détecte si optimizer.step() a réellement été exécuté sans appeler scaler.get_scale() (qui synchronise le GPU)
-        prev_step_count = getattr(self.optimizer, "_step_count", 0)
-        self.scaler.scale(loss).backward()
-        self.scaler.unscale_(self.optimizer)
-        torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.config.max_grad_norm)
-        self.scaler.step(self.optimizer)
-        self.scaler.update()
+        if self.scaler.is_enabled():
+            prev_step_count = getattr(self.optimizer, "_step_count", 0)
+            self.scaler.scale(loss).backward()
+            self.scaler.unscale_(self.optimizer)
+            grad_norm = torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.config.max_grad_norm)
+            self.scaler.step(self.optimizer)
+            self.scaler.update()
+            step_executed = getattr(self.optimizer, "_step_count", 0) > prev_step_count
+            gn_val = float(grad_norm.item())
+        else:
+            loss.backward()
+            grad_norm = torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.config.max_grad_norm)
+            gn_val = float(grad_norm.item())
+            step_executed = math.isfinite(gn_val) and bool(torch.isfinite(loss).item())
+            if step_executed:
+                self.optimizer.step()
 
-        step_executed = getattr(self.optimizer, "_step_count", 0) > prev_step_count
         if not step_executed:
             self.skipped_steps += 1
 
-        return logits.detach(), loss.detach(), step_executed
+        return logits.detach(), loss.detach(), gn_val, step_executed
 
     def train_epoch(self, loader: DataLoader, epoch: int) -> EpochMetrics:
         """Exécute une epoch complète d'entraînement et retourne les métriques agrégées."""
@@ -199,7 +225,7 @@ class MarineTrainer(BaseTrainer):
         )
         for step_idx, (images, labels) in enumerate(iterator):
             images, labels = self._to_device_batch(images, labels)
-            logits, loss_tensor, step_executed = self._step_batch(images, labels)
+            logits, loss_tensor, gn_val, step_executed = self._step_batch(images, labels)
             if self.scheduler is not None and step_executed:
                 self.scheduler.step()
 
@@ -208,8 +234,10 @@ class MarineTrainer(BaseTrainer):
                 valid_batches += 1
                 self.tracker.update(logits, labels, 0.0)
 
-            if self.ctx.is_main_process and step_idx % 25 == 0:
+            if self.ctx.is_main_process and (step_idx == 0 or (step_idx + 1) % 5 == 0 or not step_executed):
                 iterator.set_postfix(
+                    loss=f"{float(loss_tensor.item()):.4f}",
+                    gn=f"{gn_val:.2f}" if math.isfinite(gn_val) else "NaN!",
                     lr=f"{self.optimizer.param_groups[0]['lr']:.2e}",
                     refresh=False,
                 )
@@ -242,7 +270,7 @@ class MarineTrainer(BaseTrainer):
         )
         for images, labels in iterator:
             images, labels = self._to_device_batch(images, labels)
-            with self.ctx.autocast():
+            with self._autocast_ctx():
                 logits = self.model(images)
                 loss = self.criterion(logits, labels)
             val_loss += loss.detach().float()
