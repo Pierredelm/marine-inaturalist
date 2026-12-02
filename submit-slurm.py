@@ -45,6 +45,8 @@ source venv/bin/activate
 # Install the library
 python -m pip install .
 
+ln -s "${{current_dir}}/dce_outputs" "$TMPDIR/code/dce_outputs"
+
 echo "Training"
 python -m torchtmpl.main {configpath} train --cluster
 
