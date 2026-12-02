@@ -1,0 +1,18 @@
+Metadata-Version: 2.4
+Name: marine-inaturalist
+Version: 0.2.0
+Summary: Classification d'images d'espèces marines (Marine iNaturalist) avec PyTorch
+Requires-Python: >=3.10
+Requires-Dist: torch
+Requires-Dist: torchvision
+Requires-Dist: albumentations
+Requires-Dist: pyyaml
+Requires-Dist: tqdm
+Requires-Dist: pillow
+Requires-Dist: numpy
+Requires-Dist: matplotlib
+Requires-Dist: kaggle
+Requires-Dist: six
+Provides-Extra: dev
+Requires-Dist: pytest>=8; extra == "dev"
+Requires-Dist: ruff; extra == "dev"

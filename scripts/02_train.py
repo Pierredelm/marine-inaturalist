@@ -102,6 +102,7 @@ class ExperimentRunner:
         self.raw_cfg = load_config(args.config, data_root_override=args.data_root)
         self.seed = int(self.raw_cfg["data"]["seed"])
         self.cluster_mode = bool(getattr(args, "cluster", False))
+        self.max_samples = getattr(args, "max_samples", None) or self.raw_cfg.get("data", {}).get("max_samples")
 
         self.transform_cfg = TransformConfig.from_dict(self.raw_cfg)
         loader_cfg = LoaderConfig.from_dict(self.raw_cfg)
@@ -137,6 +138,7 @@ class ExperimentRunner:
                 val_ratio=float(data_cfg.get("val_ratio", 0.2)),
                 seed=self.seed,
                 class_map_out_dir=self.train_cfg.logs_dir if ctx.is_main_process else None,
+                max_samples=int(self.max_samples) if self.max_samples is not None else None,
             )
 
             # En mode cluster, ajuste num_classes au nombre réel de dossiers d'espèces détectés
@@ -174,7 +176,7 @@ class ExperimentRunner:
             cleanup_device(ctx)
 
 
-def parse_args() -> argparse.Namespace: #ajout flag cluster (pas sharding/download)
+def parse_args() -> argparse.Namespace:
     """Analyse les arguments de la ligne de commande."""
     parser = argparse.ArgumentParser(description="Entraîne le classifieur d'espèces marines Marine iNaturalist.")
     parser.add_argument("--config", type=Path, default=Path("configs/default.yaml"), help="Chemin du fichier YAML.")
@@ -182,6 +184,7 @@ def parse_args() -> argparse.Namespace: #ajout flag cluster (pas sharding/downlo
     parser.add_argument("--epochs", type=int, default=None, help="Surcharge du nombre total d'epochs.")
     parser.add_argument("--batch-size", type=int, default=None, help="Surcharge de la taille de batch par GPU.")
     parser.add_argument("--num-workers", type=int, default=None, help="Surcharge du nombre de workers DataLoader.")
+    parser.add_argument("--max-samples", type=int, default=None, help="Limite le nombre d'images (test rapide).")
     parser.add_argument("--resume", type=Path, default=None, help="Chemin vers un checkpoint *_last.pt à reprendre.")
     parser.add_argument(
         "--cluster",

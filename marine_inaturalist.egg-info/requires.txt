@@ -1,0 +1,14 @@
+torch
+torchvision
+albumentations
+pyyaml
+tqdm
+pillow
+numpy
+matplotlib
+kaggle
+six
+
+[dev]
+pytest>=8
+ruff

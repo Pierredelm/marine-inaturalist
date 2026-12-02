@@ -14,7 +14,7 @@ import albumentations as A
 import numpy as np
 from PIL import Image
 import torch
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader, Dataset, Subset
 from torch.utils.data.distributed import DistributedSampler
 
 
@@ -194,10 +194,10 @@ class MarineSpeciesDataset(BaseManifestDataset):
             return self._decode_pil(img)
 
 
-class ClusterImageFolderDataset(Dataset): # nouveau > va regarder les données direct sur le clusyer (pas grand chose de spécial sinon, à part pas de sharding/download)
+class ClusterImageFolderDataset(Dataset):
     """Dataset direct sur arborescence ImageFolder du cluster (sans manifestes ni dataset.bin)."""
 
-    IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
+    IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif", ".tif", ".tiff"}
 
     def __init__(
         self,
@@ -271,6 +271,7 @@ def create_dataloaders(
     val_ratio: float = 0.2,
     seed: int = 42,
     class_map_out_dir: str | Path | None = None,
+    max_samples: int | None = None,
 ) -> tuple[DataLoader, DataLoader, int | None]:
     """Instancie les DataLoaders d'entraînement et de validation (local binaires ou cluster ImageFolder)."""
     detected_num_classes: int | None = None
@@ -321,6 +322,13 @@ def create_dataloaders(
             transform=val_transform,
             decode_min_side=loader_cfg.decode_min_side,
         )
+
+    # Sous-échantillonnage rapide pour les tests de fumée (smoke tests)
+    if max_samples is not None and max_samples > 0:
+        train_limit = min(len(train_dataset), max_samples)
+        val_limit = min(len(val_dataset), max(loader_cfg.batch_size, max_samples // 4))
+        train_dataset = Subset(train_dataset, list(range(train_limit)))
+        val_dataset = Subset(val_dataset, list(range(val_limit)))
 
     train_sampler = DistributedSampler(train_dataset, shuffle=True) if is_distributed else None
     val_sampler = DistributedSampler(val_dataset, shuffle=False) if is_distributed else None

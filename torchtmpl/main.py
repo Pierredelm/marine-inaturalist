@@ -43,10 +43,17 @@ def main() -> None:
     parser.add_argument("--epochs", type=int, default=None, help="Surcharge optionnelle du nombre d'epochs.")
     parser.add_argument("--batch-size", type=int, default=None, help="Surcharge optionnelle du batch_size.")
     parser.add_argument("--num-workers", type=int, default=None, help="Surcharge optionnelle de num_workers.")
+    parser.add_argument("--max-samples", type=int, default=None, help="Limite le nombre d'images (test rapide).")
     parser.add_argument("--resume", type=Path, default=None, help="Chemin vers un checkpoint *_last.pt.")
     parser.add_argument("--checkpoint", type=Path, default=None, help="Checkpoint à évaluer en mode test.")
     parser.add_argument("--test-dir", type=Path, default=None, help="Dossier d'images test non étiquetées.")
-    parser.add_argument("--output-csv", type=Path, default=Path("submission.csv"), help="CSV de sortie en mode test.")
+    parser.add_argument("--output-csv", type=Path, default=None, help="CSV de sortie en mode test.")
+    parser.add_argument(
+        "--csv-header",
+        type=str,
+        default="id,label",
+        help="En-tête des 2 colonnes CSV Kaggle (ex: 'id,label' ou 'imgname,label').",
+    )
     args = parser.parse_args()
 
     if args.mode == "train":
@@ -58,10 +65,15 @@ def main() -> None:
         cfg = eval_mod.load_config(args.config, data_root_override=args.data_root)
         model_name = eval_mod.get_model_name(cfg)
         ckpt = args.checkpoint or (Path(cfg["paths"]["checkpoints_dir"]) / f"{model_name}_best.pt")
+        submissions_dir = Path(cfg["paths"].get("submissions_dir", "dce_outputs/submissions"))
+        out_csv = args.output_csv or (submissions_dir / "submission.csv")
+        cols = tuple(c.strip() for c in args.csv_header.split(",")[:2])
+        header = (cols[0], cols[1]) if len(cols) == 2 else ("id", "label")
+
         evaluator = eval_mod.ModelEvaluator(cfg=cfg, checkpoint_path=ckpt)
         try:
             if args.test_dir is not None:
-                evaluator.predict_test(test_dir=args.test_dir, output_csv=args.output_csv)
+                evaluator.predict_test(test_dir=args.test_dir, output_csv=out_csv, header=header)
             else:
                 evaluator.evaluate_validation()
         finally:
