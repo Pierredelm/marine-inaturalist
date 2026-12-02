@@ -13,7 +13,7 @@ def makejob(commit_id, configpath, nruns):
 #SBATCH --nodes=1
 #SBATCH --partition=gpu_prod_long
 #SBATCH --time=16:00:00
-#SBATCH --exclude=sh00,sh[10-19]
+#SBATCH --exclude=sh00,sh[10-22],tx[00-16]
 #SBATCH --cpus-per-task=12
 #SBATCH --output=dce_outputs/slurm/slurm-%A_%a.out
 #SBATCH --error=dce_outputs/slurm/slurm-%A_%a.err
@@ -39,14 +39,11 @@ git checkout {commit_id}
 
 
 echo "Setting up the virtual environment"
-if [ -f "${{current_dir}}/venv/bin/activate" ]; then
-    source "${{current_dir}}/venv/bin/activate"
-else
-    python3 -m venv --system-site-packages venv
-    source venv/bin/activate
-    # Install the library without reinstalling heavy system/CUDA packages
-    python -m pip install --no-deps --no-build-isolation .
-fi
+python3 -m venv venv
+source venv/bin/activate
+
+# Install the library
+python -m pip install .
 
 ln -s "${{current_dir}}/dce_outputs" "$TMPDIR/code/dce_outputs"
 

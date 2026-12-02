@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from concurrent.futures import ThreadPoolExecutor
 import csv
 from dataclasses import dataclass
 import io
@@ -55,7 +56,7 @@ class LoaderConfig:
         )
 
 
-def _worker_init_fn(worker_id: int) -> None: #empiriquement j'ai remarqué que le tauux de traitement avait énromément de jitter
+def _worker_init_fn(worker_id: int) -> None:
     """Limite chaque worker DataLoader à 1 thread CPU (évite la contention OpenCV/BLAS/PyTorch)."""
     torch.set_num_threads(1)
     try:
@@ -192,7 +193,7 @@ class MarineSpeciesDataset(BaseManifestDataset):
             img.draft("RGB", (self.decode_min_side, self.decode_min_side))
         if img.mode != "RGB":
             img = img.convert("RGB")
-        return np.asarray(img, dtype=np.uint8)
+        return np.array(img, dtype=np.uint8)
 
     def _load_image(self, record: SampleRecord) -> np.ndarray:
         """Charge l'image depuis dataset.bin si disponible, sinon depuis le système de fichiers."""
@@ -219,15 +220,43 @@ class ClusterImageFolderDataset(Dataset):
         samples: list[tuple[str, int]],
         transform: A.Compose | None = None,
         decode_min_side: int = 224,
+        io_threads: int = 8,
     ) -> None:
         self.samples = samples
         self.transform = transform
         self.decode_min_side = decode_min_side
+        self.io_threads = max(1, io_threads)
+        self._io_pool: ThreadPoolExecutor | None = None
+        Image.init()  # Pré-initialise les codecs PIL avant toute exécution multi-thread
+
+    def __getstate__(self) -> dict[str, Any]:
+        """Exclut le ThreadPoolExecutor lors de la sérialisation vers les workers DataLoader."""
+        state = self.__dict__.copy()
+        state["_io_pool"] = None
+        return state
+
+    def __del__(self) -> None:
+        """Ferme proprement le pool de threads I/O à la destruction du worker."""
+        if getattr(self, "_io_pool", None) is not None:
+            try:
+                self._io_pool.shutdown(wait=False)
+            except Exception:
+                pass
+
+    def _get_io_pool(self) -> ThreadPoolExecutor:
+        """Instancie paresseusement le pool de lecture NFS à l'intérieur du processus worker."""
+        if self._io_pool is None:
+            self._io_pool = ThreadPoolExecutor(
+                max_workers=self.io_threads,
+                thread_name_prefix="nfs-io",
+            )
+        return self._io_pool
 
     def __len__(self) -> int:
         return len(self.samples)
 
-    def __getitem__(self, idx: int) -> tuple[torch.Tensor, int]:
+    def _fetch_and_decode(self, idx: int) -> tuple[np.ndarray, int]:
+        """Lit un fichier compressé en un seul appel NFS et le décode en NumPy RGB uint8 (GIL relâché)."""
         image_path, label = self.samples[idx]
 
         # Lit le fichier compressé en un seul appel contigu sur NFS (réduit les aller-retours RPC)
@@ -239,14 +268,29 @@ class ClusterImageFolderDataset(Dataset):
                 img.draft("RGB", (self.decode_min_side, self.decode_min_side))
             if img.mode != "RGB":
                 img = img.convert("RGB")
-            arr = np.asarray(img, dtype=np.uint8)
+            arr = np.array(img, dtype=np.uint8)
 
+        return arr, label
+
+    def _apply_transform(self, arr: np.ndarray, label: int) -> tuple[torch.Tensor, int]:
+        """Applique les augmentations Albumentations dans le thread principal du worker."""
         if self.transform is not None:
             image_tensor = self.transform(image=arr)["image"]
         else:
             image_tensor = torch.from_numpy(np.ascontiguousarray(arr)).permute(2, 0, 1)
-
         return image_tensor, label
+
+    def __getitem__(self, idx: int) -> tuple[torch.Tensor, int]:
+        arr, label = self._fetch_and_decode(idx)
+        return self._apply_transform(arr, label)
+
+    def __getitems__(self, indices: list[int]) -> list[tuple[torch.Tensor, int]]:
+        """Précharge et décode un batch complet en parallèle sur NFS (appelé par PyTorch DataLoader)."""
+        if self.io_threads <= 1 or len(indices) <= 1:
+            return [self[idx] for idx in indices]
+
+        decoded_batch = list(self._get_io_pool().map(self._fetch_and_decode, indices))
+        return [self._apply_transform(arr, label) for arr, label in decoded_batch]
 
 
 def _scan_cluster_imagefolder(
