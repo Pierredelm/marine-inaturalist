@@ -14,6 +14,7 @@ def makejob(commit_id, configpath, nruns):
 #SBATCH --partition=gpu_prod_long
 #SBATCH --time=16:00:00
 #SBATCH --exclude=sh00,sh[10-19]
+#SBATCH --cpus-per-task=12
 #SBATCH --output=dce_outputs/slurm/slurm-%A_%a.out
 #SBATCH --error=dce_outputs/slurm/slurm-%A_%a.err
 #SBATCH --array=1-{nruns}

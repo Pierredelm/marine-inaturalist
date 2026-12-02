@@ -25,7 +25,7 @@ train:
   epochs: 25
   batch_size: 256
   num_workers: 4
-  prefetch_factor: 2
+  prefetch_factor: 4
   channels_last: true
   lr: 1.5e-3
   warmup_epochs: 2.0
