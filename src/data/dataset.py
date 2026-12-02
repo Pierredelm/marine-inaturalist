@@ -55,6 +55,17 @@ class LoaderConfig:
         )
 
 
+def _worker_init_fn(worker_id: int) -> None: #empiriquement j'ai remarqué que le tauux de traitement avait énromément de jitter
+    """Limite chaque worker DataLoader à 1 thread CPU (évite la contention OpenCV/BLAS/PyTorch)."""
+    torch.set_num_threads(1)
+    try:
+        import cv2
+
+        cv2.setNumThreads(0)
+    except ImportError:
+        pass
+
+
 def is_local_dataset_present(manifests_dir: str | Path) -> bool:
     """Vérifie si les manifestes locaux (train.csv et val.csv) existent déjà et sont non vides."""
     root = Path(manifests_dir)
@@ -179,7 +190,9 @@ class MarineSpeciesDataset(BaseManifestDataset):
             # Mode draft libjpeg : décode directement à l'échelle 1/2, 1/4 ou 1/8 tout en
             # garantissant des dimensions >= decode_min_side. Sans effet sur les formats non-JPEG.
             img.draft("RGB", (self.decode_min_side, self.decode_min_side))
-        return np.array(img.convert("RGB"), dtype=np.uint8)
+        if img.mode != "RGB":
+            img = img.convert("RGB")
+        return np.asarray(img, dtype=np.uint8)
 
     def _load_image(self, record: SampleRecord) -> np.ndarray:
         """Charge l'image depuis dataset.bin si disponible, sinon depuis le système de fichiers."""
@@ -203,7 +216,7 @@ class ClusterImageFolderDataset(Dataset):
 
     def __init__(
         self,
-        samples: list[tuple[Path, int]],
+        samples: list[tuple[str, int]],
         transform: A.Compose | None = None,
         decode_min_side: int = 224,
     ) -> None:
@@ -214,19 +227,26 @@ class ClusterImageFolderDataset(Dataset):
     def __len__(self) -> int:
         return len(self.samples)
 
-    def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor]:
+    def __getitem__(self, idx: int) -> tuple[torch.Tensor, int]:
         image_path, label = self.samples[idx]
-        with Image.open(image_path) as img:
+
+        # Lit le fichier compressé en un seul appel contigu sur NFS (réduit les aller-retours RPC)
+        with open(image_path, "rb") as f:
+            raw_bytes = f.read()
+
+        with Image.open(io.BytesIO(raw_bytes)) as img:
             if self.decode_min_side > 0:
                 img.draft("RGB", (self.decode_min_side, self.decode_min_side))
-            arr = np.array(img.convert("RGB"), dtype=np.uint8)
+            if img.mode != "RGB":
+                img = img.convert("RGB")
+            arr = np.asarray(img, dtype=np.uint8)
 
         if self.transform is not None:
             image_tensor = self.transform(image=arr)["image"]
         else:
-            image_tensor = torch.from_numpy(arr).permute(2, 0, 1).float() / 255.0
+            image_tensor = torch.from_numpy(np.ascontiguousarray(arr)).permute(2, 0, 1)
 
-        return image_tensor, torch.tensor(label, dtype=torch.long)
+        return image_tensor, label
 
 
 def _scan_cluster_imagefolder(
@@ -235,14 +255,10 @@ def _scan_cluster_imagefolder(
     seed: int = 42,
     cache_dir: str | Path | None = None,
     max_samples: int | None = None,
-) -> tuple[list[tuple[Path, int]], list[tuple[Path, int]], dict[str, int]]:
+) -> tuple[list[tuple[str, int]], list[tuple[str, int]], dict[str, int]]:
     """Parcourt rapidement <images_dir>/<espece> via os.scandir (sans appels stat() NFS coûteux)."""
     root = Path(images_dir)
-    if not is_cluster_dataset_present(root):
-        raise FileNotFoundError(
-            f"[Mode Cluster] Répertoire d'images introuvable ou vide : {root.resolve()}"
-        )
-
+    root_str = str(root)
     cache_path = Path(cache_dir) / "cluster_index_cache.json" if cache_dir is not None else None
 
     # 1. Recharge l'index complet depuis dce_outputs/logs/cluster_index_cache.json s'il existe déjà
@@ -251,8 +267,13 @@ def _scan_cluster_imagefolder(
         with open(cache_path, mode="r", encoding="utf-8") as f:
             cached = json.load(f)
         class_to_idx: dict[str, int] = cached["class_to_idx"]
-        all_samples = [(root / rel_path, int(label)) for rel_path, label in cached["samples"]]
+        all_samples = [(f"{root_str}/{rel_path}", int(label)) for rel_path, label in cached["samples"]]
     else:
+        if not is_cluster_dataset_present(root):
+            raise FileNotFoundError(
+                f"[Mode Cluster] Répertoire d'images introuvable ou vide : {root.resolve()}"
+            )
+
         with os.scandir(root) as it:
             class_names = sorted(
                 entry.name
@@ -268,19 +289,19 @@ def _scan_cluster_imagefolder(
             flush=True,
         )
 
-        all_samples = []
+        all_samples: list[tuple[str, int]] = []
         rel_records: list[tuple[str, int]] = []
         valid_exts = ClusterImageFolderDataset.IMAGE_EXTS
 
         for i, cname in enumerate(class_names):
             label = class_to_idx[cname]
-            cpath = root / cname
+            cpath = f"{root_str}/{cname}"
             with os.scandir(cpath) as fit:
                 for fentry in fit:
                     if fentry.is_file(follow_symlinks=True):
                         ext = os.path.splitext(fentry.name)[1].lower()
                         if ext in valid_exts:
-                            all_samples.append((Path(fentry.path), label))
+                            all_samples.append((f"{cpath}/{fentry.name}", label))
                             if early_stop_limit is None:
                                 rel_records.append((f"{cname}/{fentry.name}", label))
 
@@ -391,7 +412,11 @@ def create_dataloaders(
     val_sampler = DistributedSampler(val_dataset, shuffle=False) if is_distributed else None
 
     worker_kwargs: dict[str, Any] = (
-        {"persistent_workers": True, "prefetch_factor": loader_cfg.prefetch_factor}
+        {
+            "persistent_workers": True,
+            "prefetch_factor": loader_cfg.prefetch_factor,
+            "worker_init_fn": _worker_init_fn,
+        }
         if loader_cfg.num_workers > 0
         else {}
     )

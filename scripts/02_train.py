@@ -6,6 +6,10 @@ import os
 
 os.environ.setdefault("NO_ALBUMENTATIONS_UPDATE", "1")  # Évite le contrôle réseau PyPI au spawn des workers
 os.environ.setdefault("MPLBACKEND", "Agg")  # Garantit un backend sans affichage graphique (SSH / SLURM)
+os.environ.setdefault("OMP_NUM_THREADS", "1")  # Évite la sur-souscription CPU entre workers DataLoader
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+os.environ.setdefault("OPENCV_FOR_THREADS_NUM", "1")
 
 import argparse
 from dataclasses import replace
@@ -38,11 +42,24 @@ def seed_everything(seed: int) -> None:
 class CudaPrefetcher:
     """Précharge le batch suivant en VRAM sur un flux CUDA secondaire pendant le calcul GPU."""
 
-    def __init__(self, loader: Any, device: torch.device, channels_last: bool = True) -> None:
+    def __init__(
+        self,
+        loader: Any,
+        device: torch.device,
+        channels_last: bool = True,
+        mean: tuple[float, float, float] = (0.485, 0.456, 0.406),
+        std: tuple[float, float, float] = (0.229, 0.224, 0.225),
+    ) -> None:
         self.loader = loader
         self.device = device
         self.channels_last = channels_last and device.type == "cuda"
         self.stream = torch.cuda.Stream(device=device) if device.type == "cuda" else None
+        if device.type == "cuda":
+            self.mean = torch.tensor(mean, device=device, dtype=torch.float32).view(1, 3, 1, 1) * 255.0
+            self.inv_std = 1.0 / (torch.tensor(std, device=device, dtype=torch.float32).view(1, 3, 1, 1) * 255.0)
+        else:
+            self.mean = None
+            self.inv_std = None
 
     def __len__(self) -> int:
         return len(self.loader)
@@ -54,10 +71,11 @@ class CudaPrefetcher:
     def _to_gpu(self, batch: tuple[torch.Tensor, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
         """Transfère un lot CPU vers la mémoire GPU de manière non bloquante."""
         images, labels = batch
+        images = images.to(self.device, non_blocking=True)
+        if images.dtype == torch.uint8:
+            images = (images.to(dtype=torch.float32) - self.mean) * self.inv_std
         if self.channels_last:
-            images = images.to(self.device, memory_format=torch.channels_last, non_blocking=True)
-        else:
-            images = images.to(self.device, non_blocking=True)
+            images = images.to(memory_format=torch.channels_last)
         labels = labels.to(self.device, non_blocking=True)
         return images, labels
 

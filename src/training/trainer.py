@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, is_dataclass, replace
 import math
 from pathlib import Path
 import time
@@ -138,34 +138,47 @@ class MarineTrainer(BaseTrainer):
         return torch.optim.lr_scheduler.LambdaLR(self.optimizer, lr_lambda)
 
     def _to_device_batch(self, images: torch.Tensor, labels: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Transfère un lot d'images et d'étiquettes vers le périphérique cible."""
-        images = images.to(self.ctx.device, memory_format=self.memory_format, non_blocking=True)
-        labels = labels.to(self.ctx.device, non_blocking=True)
+        """Transfère un lot d'images et d'étiquettes vers le périphérique cible si nécessaire."""
+        if images.device != self.ctx.device:
+            images = images.to(self.ctx.device, non_blocking=True)
+        if images.dtype == torch.uint8:
+            if not hasattr(self, "_norm_mean") or self._norm_mean.device != self.ctx.device:
+                self._norm_mean = (
+                    torch.tensor((0.485, 0.456, 0.406), device=self.ctx.device, dtype=torch.float32).view(1, 3, 1, 1)
+                    * 255.0
+                )
+                self._norm_inv_std = 1.0 / (
+                    torch.tensor((0.229, 0.224, 0.225), device=self.ctx.device, dtype=torch.float32).view(1, 3, 1, 1)
+                    * 255.0
+                )
+            images = (images.to(dtype=torch.float32) - self._norm_mean) * self._norm_inv_std
+        if self.memory_format == torch.channels_last and not images.is_contiguous(memory_format=torch.channels_last):
+            images = images.to(memory_format=torch.channels_last)
+        if labels.device != self.ctx.device:
+            labels = labels.to(self.ctx.device, non_blocking=True)
         return images, labels
 
-    def _step_batch(self, images: torch.Tensor, labels: torch.Tensor) -> tuple[torch.Tensor, float, float, bool]:
-        """Exécute passe avant, rétro-propagation, écrêtage des gradients et mise à jour AdamW."""
+    def _step_batch(self, images: torch.Tensor, labels: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, bool]:
+        """Exécute passe avant, rétro-propagation, écrêtage des gradients et mise à jour AdamW sans synchro CPU."""
         self.optimizer.zero_grad(set_to_none=True)
 
         with self.ctx.autocast():
             logits = self.model(images)
             loss = self.criterion(logits, labels)
 
-        loss_val = float(loss.item())
-        if not math.isfinite(loss_val):
-            # Ne jamais rétro-propager une perte NaN/Inf afin de ne pas corrompre les moments AdamW
-            self.skipped_steps += 1
-            return logits.detach(), loss_val, float("nan"), False
-
-        scale_before = self.scaler.get_scale()
+        # Détecte si optimizer.step() a réellement été exécuté sans appeler scaler.get_scale() (qui synchronise le GPU)
+        prev_step_count = getattr(self.optimizer, "_step_count", 0)
         self.scaler.scale(loss).backward()
         self.scaler.unscale_(self.optimizer)
-        grad_norm = torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.config.max_grad_norm)
+        torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.config.max_grad_norm)
         self.scaler.step(self.optimizer)
         self.scaler.update()
-        step_executed = self.scaler.get_scale() >= scale_before
 
-        return logits.detach(), loss_val, float(grad_norm), step_executed
+        step_executed = getattr(self.optimizer, "_step_count", 0) > prev_step_count
+        if not step_executed:
+            self.skipped_steps += 1
+
+        return logits.detach(), loss.detach(), step_executed
 
     def train_epoch(self, loader: DataLoader, epoch: int) -> EpochMetrics:
         """Exécute une epoch complète d'entraînement et retourne les métriques agrégées."""
@@ -176,29 +189,42 @@ class MarineTrainer(BaseTrainer):
         self.tracker.reset()
         self.skipped_steps = 0
 
+        running_loss = torch.zeros((), device=self.ctx.device, dtype=torch.float32)
+        valid_batches = 0
+
         iterator = (
-            tqdm(loader, desc=f"Epoch {epoch:02d}/{self.config.epochs:02d} [Entraînement]", leave=False)
+            tqdm(loader, desc=f"Epoch {epoch:02d}/{self.config.epochs:02d} [Entraînement]", leave=False, mininterval=2.0)
             if self.ctx.is_main_process
             else loader
         )
-        for images, labels in iterator:
+        for step_idx, (images, labels) in enumerate(iterator):
             images, labels = self._to_device_batch(images, labels)
-            logits, loss_val, grad_norm, step_executed = self._step_batch(images, labels)
+            logits, loss_tensor, step_executed = self._step_batch(images, labels)
             if self.scheduler is not None and step_executed:
                 self.scheduler.step()
 
-            if math.isfinite(loss_val):
-                self.tracker.update(logits, labels, loss_val)
-            if self.ctx.is_main_process:
+            if step_executed:
+                running_loss += loss_tensor.float()
+                valid_batches += 1
+                self.tracker.update(logits, labels, 0.0)
+
+            if self.ctx.is_main_process and step_idx % 25 == 0:
                 iterator.set_postfix(
-                    loss=f"{loss_val:.4f}",
-                    gn=f"{grad_norm:.2f}",
                     lr=f"{self.optimizer.param_groups[0]['lr']:.2e}",
+                    refresh=False,
                 )
 
         if self.skipped_steps and self.ctx.is_main_process:
-            print(f"  [avertissement] {self.skipped_steps} lots à perte non finie ignorés à l'epoch {epoch}")
-        return self.tracker.compute()
+            print(f"  [avertissement] {self.skipped_steps} lots à gradient non fini ignorés à l'epoch {epoch}")
+
+        metrics = self.tracker.compute()
+        if valid_batches > 0:
+            avg_loss = float((running_loss / valid_batches).item())
+            if is_dataclass(metrics):
+                metrics = replace(metrics, loss=avg_loss)
+            else:
+                metrics.loss = avg_loss
+        return metrics
 
     @torch.no_grad()
     def validate(self, loader: DataLoader) -> EpochMetrics:
@@ -206,16 +232,32 @@ class MarineTrainer(BaseTrainer):
         self.model.eval()
         self.tracker.reset()
 
-        iterator = tqdm(loader, desc="Validation", leave=False) if self.ctx.is_main_process else loader
+        val_loss = torch.zeros((), device=self.ctx.device, dtype=torch.float32)
+        val_batches = 0
+
+        iterator = (
+            tqdm(loader, desc="Validation", leave=False, mininterval=2.0)
+            if self.ctx.is_main_process
+            else loader
+        )
         for images, labels in iterator:
             images, labels = self._to_device_batch(images, labels)
             with self.ctx.autocast():
                 logits = self.model(images)
                 loss = self.criterion(logits, labels)
-            self.tracker.update(logits, labels, float(loss.item()))
+            val_loss += loss.detach().float()
+            val_batches += 1
+            self.tracker.update(logits, labels, 0.0)
 
         self.tracker.sync_distributed(self.ctx.device)
-        return self.tracker.compute()
+        metrics = self.tracker.compute()
+        if val_batches > 0:
+            avg_loss = float((val_loss / val_batches).item())
+            if is_dataclass(metrics):
+                metrics = replace(metrics, loss=avg_loss)
+            else:
+                metrics.loss = avg_loss
+        return metrics
 
     def fit(
         self,

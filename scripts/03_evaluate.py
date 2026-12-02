@@ -6,10 +6,15 @@ import os
 
 os.environ.setdefault("NO_ALBUMENTATIONS_UPDATE", "1")
 os.environ.setdefault("MPLBACKEND", "Agg")
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+os.environ.setdefault("OPENCV_FOR_THREADS_NUM", "1")
 
 import argparse
 from collections import Counter, defaultdict
 import csv
+import io
 import json
 from pathlib import Path
 from typing import Any
@@ -21,7 +26,7 @@ import torch
 from torch.utils.data import DataLoader, Dataset
 from tqdm import tqdm
 
-from src.data.dataset import MarineSpeciesDataset
+from src.data.dataset import MarineSpeciesDataset, _worker_init_fn
 from src.data.transforms import MarineTransformBuilder, TransformConfig
 from src.models import build_model, get_model_name
 from src.utils.config import load_config
@@ -34,25 +39,35 @@ class UnlabeledImageDataset(Dataset):
     IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".gif", ".webp"}
 
     def __init__(self, image_dir: Path, transform: A.Compose, decode_min_side: int = 224) -> None:
-        self.paths = sorted(
-            p for p in image_dir.rglob("*") if p.is_file() and p.suffix.lower() in self.IMAGE_EXTS
-        )
-        if not self.paths:
-            raise FileNotFoundError(f"Aucune image trouvée dans le répertoire : {image_dir.resolve()}")
+        root = Path(image_dir)
+        found: list[tuple[str, str]] = []
+        for dirpath, _, filenames in os.walk(root):
+            for fname in filenames:
+                stem, ext = os.path.splitext(fname)
+                if ext.lower() in self.IMAGE_EXTS:
+                    found.append((os.path.join(dirpath, fname), stem))
+        found.sort(key=lambda item: item[0])
+        self.samples = found
+        if not self.samples:
+            raise FileNotFoundError(f"Aucune image trouvée dans le répertoire : {root.resolve()}")
         self.transform = transform
         self.decode_min_side = decode_min_side
 
     def __len__(self) -> int:
-        return len(self.paths)
+        return len(self.samples)
 
     def __getitem__(self, idx: int) -> tuple[torch.Tensor, str]:
-        path = self.paths[idx]
-        with Image.open(path) as img:
+        path, stem = self.samples[idx]
+        with open(path, "rb") as f:
+            raw_bytes = f.read()
+        with Image.open(io.BytesIO(raw_bytes)) as img:
             if self.decode_min_side > 0:
                 img.draft("RGB", (self.decode_min_side, self.decode_min_side))
-            arr = np.array(img.convert("RGB"), dtype=np.uint8)
+            if img.mode != "RGB":
+                img = img.convert("RGB")
+            arr = np.asarray(img, dtype=np.uint8)
         tensor = self.transform(image=arr)["image"]
-        return tensor, path.stem
+        return tensor, stem
 
 
 class ModelEvaluator:
@@ -94,11 +109,27 @@ class ModelEvaluator:
         self.model = model
 
         t_cfg = TransformConfig.from_dict(cfg)
+        self._norm_mean = (
+            torch.tensor(t_cfg.mean, device=self.ctx.device, dtype=torch.float32).view(1, 3, 1, 1) * 255.0
+        )
+        self._norm_inv_std = 1.0 / (
+            torch.tensor(t_cfg.std, device=self.ctx.device, dtype=torch.float32).view(1, 3, 1, 1) * 255.0
+        )
+
         t_builder = MarineTransformBuilder(t_cfg)
         self.val_transform = t_builder.build_val()
         self.decode_min_side = int(cfg.get("data", {}).get("decode_min_side", t_cfg.image_size))
         self.batch_size = int(cfg.get("train", {}).get("batch_size", 64))
         self.num_workers = int(cfg.get("train", {}).get("num_workers", 4))
+
+    def _prepare_images(self, images: torch.Tensor) -> torch.Tensor:
+        """Transfère un lot vers le périphérique cible, normalise uint8 -> float32 et applique channels_last."""
+        images = images.to(self.ctx.device, non_blocking=True)
+        if images.dtype == torch.uint8:
+            images = (images.to(dtype=torch.float32) - self._norm_mean) * self._norm_inv_std
+        if self.channels_last:
+            images = images.to(memory_format=self.memory_format)
+        return images
 
     def close(self) -> None:
         """Libère proprement le contexte matériel."""
@@ -112,64 +143,82 @@ class ModelEvaluator:
             transform=self.val_transform,
             decode_min_side=self.decode_min_side,
         )
+        worker_kwargs: dict[str, Any] = (
+            {"worker_init_fn": _worker_init_fn, "persistent_workers": True}
+            if self.num_workers > 0
+            else {}
+        )
         loader = DataLoader(
             val_dataset,
             batch_size=self.batch_size,
             shuffle=False,
             num_workers=self.num_workers,
             pin_memory=(self.ctx.device.type == "cuda"),
+            **worker_kwargs,
         )
 
         num_classes = len(self.idx_to_class)
-        tp = torch.zeros(num_classes, dtype=torch.long)
-        pred_count = torch.zeros(num_classes, dtype=torch.long)
-        target_count = torch.zeros(num_classes, dtype=torch.long)
-        top1_correct = 0
-        top5_correct = 0
+        dev = self.ctx.device
+        tp = torch.zeros(num_classes, dtype=torch.long, device=dev)
+        pred_count = torch.zeros(num_classes, dtype=torch.long, device=dev)
+        target_count = torch.zeros(num_classes, dtype=torch.long, device=dev)
+        top1_correct = torch.zeros((), dtype=torch.long, device=dev)
+        top5_correct = torch.zeros((), dtype=torch.long, device=dev)
         total = 0
         confusion_pairs: dict[int, Counter[int]] = defaultdict(Counter)
 
         for images, labels in tqdm(loader, desc="Évaluation [Validation]", unit="batch"):
-            images = images.to(self.ctx.device, memory_format=self.memory_format, non_blocking=True)
+            images = self._prepare_images(images)
+            labels_dev = labels.to(dev, non_blocking=True)
             with self.ctx.autocast():
                 logits = self.model(images)
 
-            logits_cpu = logits.float().cpu()
-            top5_preds = logits_cpu.topk(k=min(5, num_classes), dim=1).indices
+            top5_preds = logits.topk(k=min(5, num_classes), dim=1).indices
             top1_preds = top5_preds[:, 0]
 
-            total += labels.size(0)
-            top1_correct += int((top1_preds == labels).sum().item())
-            top5_correct += int((top5_preds == labels.unsqueeze(1)).any(dim=1).sum().item())
+            total += labels_dev.size(0)
+            correct_mask = top1_preds == labels_dev
+            top1_correct += correct_mask.sum()
+            top5_correct += (top5_preds == labels_dev.unsqueeze(1)).any(dim=1).sum()
 
-            correct_mask = top1_preds == labels
-            tp += torch.bincount(labels[correct_mask], minlength=num_classes)
+            tp += torch.bincount(labels_dev[correct_mask], minlength=num_classes)
             pred_count += torch.bincount(top1_preds, minlength=num_classes)
-            target_count += torch.bincount(labels, minlength=num_classes)
+            target_count += torch.bincount(labels_dev, minlength=num_classes)
 
-            for true_idx, pred_idx in zip(labels[~correct_mask].tolist(), top1_preds[~correct_mask].tolist()):
-                confusion_pairs[true_idx][pred_idx] += 1
+            wrong_mask = ~correct_mask
+            if wrong_mask.any():
+                for true_idx, pred_idx in zip(
+                    labels_dev[wrong_mask].cpu().tolist(),
+                    top1_preds[wrong_mask].cpu().tolist(),
+                ):
+                    confusion_pairs[true_idx][pred_idx] += 1
 
-        denom = pred_count + target_count
-        present = target_count > 0
+        tp_cpu = tp.cpu()
+        pred_count_cpu = pred_count.cpu()
+        target_count_cpu = target_count.cpu()
+        top1_correct_val = int(top1_correct.item())
+        top5_correct_val = int(top5_correct.item())
+
+        denom = pred_count_cpu + target_count_cpu
+        present = target_count_cpu > 0
         f1_per_class = torch.where(
             denom > 0,
-            2.0 * tp.float() / denom.float(),
+            2.0 * tp_cpu.float() / denom.float(),
             torch.zeros_like(denom, dtype=torch.float32),
         )
         macro_f1 = float(f1_per_class[present].mean().item()) if present.any() else 0.0
 
         print("\n" + "=" * 72)
         print(f"Échantillons de validation : {total:,}")
-        print(f"Exactitude Top-1           : {top1_correct / max(1, total):.2%}")
-        print(f"Exactitude Top-5           : {top5_correct / max(1, total):.2%}")
+        print(f"Exactitude Top-1           : {top1_correct_val / max(1, total):.2%}")
+        print(f"Exactitude Top-5           : {top5_correct_val / max(1, total):.2%}")
         print(f"Macro-F1                   : {macro_f1:.4f}")
         print("=" * 72)
 
         report_path = self.logs_dir / "val_per_class_report.csv"
         rows = []
         for idx in range(num_classes):
-            support = int(target_count[idx].item())
+            support = int(target_count_cpu[idx].item())
             if support == 0:
                 continue
             f1 = float(f1_per_class[idx].item())
@@ -177,7 +226,7 @@ class ModelEvaluator:
             if confusion_pairs[idx]:
                 mistake_idx, mistake_cnt = confusion_pairs[idx].most_common(1)[0]
                 top_mistake = f"{self.idx_to_class[mistake_idx]} ({mistake_cnt})"
-            rows.append((self.idx_to_class[idx], support, int(tp[idx].item()), round(f1, 4), top_mistake))
+            rows.append((self.idx_to_class[idx], support, int(tp_cpu[idx].item()), round(f1, 4), top_mistake))
 
         rows.sort(key=lambda r: r[3], reverse=True)
         with open(report_path, mode="w", newline="", encoding="utf-8") as f:
@@ -209,12 +258,18 @@ class ModelEvaluator:
             transform=self.val_transform,
             decode_min_side=self.decode_min_side,
         )
+        worker_kwargs: dict[str, Any] = (
+            {"worker_init_fn": _worker_init_fn, "persistent_workers": True}
+            if self.num_workers > 0
+            else {}
+        )
         loader = DataLoader(
             test_ds,
             batch_size=self.batch_size,
             shuffle=False,
             num_workers=self.num_workers,
             pin_memory=(self.ctx.device.type == "cuda"),
+            **worker_kwargs,
         )
 
         output_csv.parent.mkdir(parents=True, exist_ok=True)
@@ -222,7 +277,7 @@ class ModelEvaluator:
             writer = csv.writer(f)
             writer.writerow(list(header))
             for images, image_ids in tqdm(loader, desc="Inférence [Test]", unit="batch"):
-                images = images.to(self.ctx.device, memory_format=self.memory_format, non_blocking=True)
+                images = self._prepare_images(images)
                 with self.ctx.autocast():
                     logits = self.model(images)
                 preds = logits.argmax(dim=1).cpu().tolist()

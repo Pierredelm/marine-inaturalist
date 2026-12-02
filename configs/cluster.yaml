@@ -24,7 +24,7 @@ model:
 train:
   epochs: 25
   batch_size: 256
-  num_workers: 4
+  num_workers: 8
   prefetch_factor: 4
   channels_last: true
   lr: 1.5e-3

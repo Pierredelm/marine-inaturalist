@@ -50,7 +50,7 @@ class MarineTransformBuilder(BaseTransformBuilder):
 
     def build_train(self) -> A.Compose:
         """Applique un warp direct vers (image_size, image_size) sans recadrage destructif,
-        suivi des augmentations géométriques/colorimétriques et de la normalisation."""
+        suivi des augmentations géométriques/colorimétriques (normalisation déportée sur GPU)."""
         return A.Compose(
             [
                 # Redimensionnement complet (warp) : préserve 100 % de l'organisme marin
@@ -67,20 +67,18 @@ class MarineTransformBuilder(BaseTransformBuilder):
                     hue=0.05,
                     p=0.5,
                 ),
-                A.Normalize(mean=self.config.mean, std=self.config.std),
                 ToTensorV2(),
             ]
         )
 
     def build_val(self) -> A.Compose:
-        """Applique uniquement le warp déterministe vers (image_size, image_size) et la normalisation."""
+        """Applique uniquement le warp déterministe vers (image_size, image_size) (normalisation sur GPU)."""
         return A.Compose(
             [
                 A.Resize(
                     height=self.config.image_size,
                     width=self.config.image_size,
                 ),
-                A.Normalize(mean=self.config.mean, std=self.config.std),
                 ToTensorV2(),
             ]
         )

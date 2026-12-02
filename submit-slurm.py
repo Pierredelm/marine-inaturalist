@@ -39,11 +39,14 @@ git checkout {commit_id}
 
 
 echo "Setting up the virtual environment"
-python3 -m venv venv
-source venv/bin/activate
-
-# Install the library
-python -m pip install .
+if [ -f "${{current_dir}}/venv/bin/activate" ]; then
+    source "${{current_dir}}/venv/bin/activate"
+else
+    python3 -m venv --system-site-packages venv
+    source venv/bin/activate
+    # Install the library without reinstalling heavy system/CUDA packages
+    python -m pip install --no-deps --no-build-isolation .
+fi
 
 ln -s "${{current_dir}}/dce_outputs" "$TMPDIR/code/dce_outputs"
 
