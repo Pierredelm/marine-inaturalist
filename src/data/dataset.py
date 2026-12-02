@@ -7,6 +7,7 @@ import csv
 from dataclasses import dataclass
 import io
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -68,14 +69,15 @@ def is_local_dataset_present(manifests_dir: str | Path) -> bool:
 
 
 def is_cluster_dataset_present(images_dir: str | Path) -> bool:
-    """Vérifie si le répertoire ImageFolder monté sur le cluster existe et contient des classes."""
+    """Vérifie rapidement via os.scandir si le répertoire ImageFolder monté sur le cluster existe."""
     root = Path(images_dir)
     if not root.is_dir():
         return False
-    class_dirs = [d for d in root.iterdir() if d.is_dir() and not d.name.startswith(".")]
-    if not class_dirs:
-        return False
-    return any(any(f.is_file() for f in cdir.iterdir()) for cdir in class_dirs)
+    with os.scandir(root) as it:
+        for entry in it:
+            if entry.is_dir(follow_symlinks=True) and not entry.name.startswith("."):
+                return True
+    return False
 
 
 class BaseManifestDataset(Dataset, ABC):
@@ -231,30 +233,83 @@ def _scan_cluster_imagefolder(
     images_dir: str | Path,
     val_ratio: float = 0.2,
     seed: int = 42,
+    cache_dir: str | Path | None = None,
+    max_samples: int | None = None,
 ) -> tuple[list[tuple[Path, int]], list[tuple[Path, int]], dict[str, int]]:
-    """Parcourt <images_dir>/<espece>/*.jpg et effectue un découpage déterministe train/val."""
+    """Parcourt rapidement <images_dir>/<espece> via os.scandir (sans appels stat() NFS coûteux)."""
     root = Path(images_dir)
     if not is_cluster_dataset_present(root):
         raise FileNotFoundError(
             f"[Mode Cluster] Répertoire d'images introuvable ou vide : {root.resolve()}"
         )
 
-    class_dirs = sorted(d for d in root.iterdir() if d.is_dir() and not d.name.startswith("."))
-    class_to_idx = {d.name: idx for idx, d in enumerate(class_dirs)}
+    cache_path = Path(cache_dir) / "cluster_index_cache.json" if cache_dir is not None else None
 
-    all_samples: list[tuple[Path, int]] = []
-    for cdir in class_dirs:
-        label = class_to_idx[cdir.name]
-        for f in sorted(cdir.iterdir()):
-            if f.is_file() and f.suffix.lower() in ClusterImageFolderDataset.IMAGE_EXTS:
-                all_samples.append((f, label))
+    # 1. Recharge l'index complet depuis dce_outputs/logs/cluster_index_cache.json s'il existe déjà
+    if cache_path is not None and cache_path.is_file() and cache_path.stat().st_size > 0:
+        print(f"[Mode Cluster] Chargement de l'index en cache : {cache_path}", flush=True)
+        with open(cache_path, mode="r", encoding="utf-8") as f:
+            cached = json.load(f)
+        class_to_idx: dict[str, int] = cached["class_to_idx"]
+        all_samples = [(root / rel_path, int(label)) for rel_path, label in cached["samples"]]
+    else:
+        with os.scandir(root) as it:
+            class_names = sorted(
+                entry.name
+                for entry in it
+                if entry.is_dir(follow_symlinks=True) and not entry.name.startswith(".")
+            )
+        class_to_idx = {name: idx for idx, name in enumerate(class_names)}
+
+        # En mode test rapide (--max-samples), arrête le scan dès qu'assez d'images sont collectées
+        early_stop_limit = int(max_samples * 2.5) if (max_samples is not None and max_samples > 0) else None
+        print(
+            f"[Mode Cluster] Scan rapide de {len(class_names)} dossiers d'espèces dans {root}...",
+            flush=True,
+        )
+
+        all_samples = []
+        rel_records: list[tuple[str, int]] = []
+        valid_exts = ClusterImageFolderDataset.IMAGE_EXTS
+
+        for i, cname in enumerate(class_names):
+            label = class_to_idx[cname]
+            cpath = root / cname
+            with os.scandir(cpath) as fit:
+                for fentry in fit:
+                    if fentry.is_file(follow_symlinks=True):
+                        ext = os.path.splitext(fentry.name)[1].lower()
+                        if ext in valid_exts:
+                            all_samples.append((Path(fentry.path), label))
+                            if early_stop_limit is None:
+                                rel_records.append((f"{cname}/{fentry.name}", label))
+
+            if (i + 1) % 250 == 0:
+                print(
+                    f"  ... {i + 1}/{len(class_names)} dossiers parcourus ({len(all_samples):,} images)",
+                    flush=True,
+                )
+
+            if early_stop_limit is not None and len(all_samples) >= early_stop_limit:
+                print(
+                    f"[Mode Cluster] Arrêt anticipé du scan ({len(all_samples)} images pour --max-samples={max_samples}).",
+                    flush=True,
+                )
+                break
+
+        # Sauvegarde l'index complet dans dce_outputs/logs/ pour accélérer les prochains runs
+        if early_stop_limit is None and cache_path is not None:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(cache_path, mode="w", encoding="utf-8") as f:
+                json.dump({"class_to_idx": class_to_idx, "samples": rel_records}, f, ensure_ascii=False)
+            print(f"[Mode Cluster] Index sauvegardé dans {cache_path} ({len(all_samples):,} images).", flush=True)
 
     if not all_samples:
         raise RuntimeError(f"[Mode Cluster] Aucune image valide trouvée dans : {root.resolve()}")
 
     rng = np.random.default_rng(seed)
     perm = rng.permutation(len(all_samples))
-    val_count = int(len(all_samples) * val_ratio)
+    val_count = max(1, int(len(all_samples) * val_ratio))
     val_samples = [all_samples[i] for i in perm[:val_count]]
     train_samples = [all_samples[i] for i in perm[val_count:]]
     return train_samples, val_samples, class_to_idx
@@ -282,6 +337,8 @@ def create_dataloaders(
             images_dir=target_dir,
             val_ratio=val_ratio,
             seed=seed,
+            cache_dir=class_map_out_dir,
+            max_samples=max_samples,
         )
         detected_num_classes = len(class_to_idx)
 
