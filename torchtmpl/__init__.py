@@ -1,0 +1,1 @@
+"""Point d'entrée compatible avec le template SLURM (python -m torchtmpl.main)."""

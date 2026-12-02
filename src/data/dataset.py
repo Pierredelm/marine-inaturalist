@@ -6,6 +6,7 @@ from abc import ABC, abstractmethod
 import csv
 from dataclasses import dataclass
 import io
+import json
 from pathlib import Path
 from typing import Any
 
@@ -51,6 +52,30 @@ class LoaderConfig:
             pin_memory=torch.cuda.is_available(),
             decode_min_side=int(data_cfg.get("decode_min_side", image_size)),
         )
+
+
+def is_local_dataset_present(manifests_dir: str | Path) -> bool:
+    """Vérifie si les manifestes locaux (train.csv et val.csv) existent déjà et sont non vides."""
+    root = Path(manifests_dir)
+    train_csv = root / "train.csv"
+    val_csv = root / "val.csv"
+    return (
+        train_csv.is_file()
+        and val_csv.is_file()
+        and train_csv.stat().st_size > 0
+        and val_csv.stat().st_size > 0
+    )
+
+
+def is_cluster_dataset_present(images_dir: str | Path) -> bool:
+    """Vérifie si le répertoire ImageFolder monté sur le cluster existe et contient des classes."""
+    root = Path(images_dir)
+    if not root.is_dir():
+        return False
+    class_dirs = [d for d in root.iterdir() if d.is_dir() and not d.name.startswith(".")]
+    if not class_dirs:
+        return False
+    return any(any(f.is_file() for f in cdir.iterdir()) for cdir in class_dirs)
 
 
 class BaseManifestDataset(Dataset, ABC):
@@ -169,26 +194,133 @@ class MarineSpeciesDataset(BaseManifestDataset):
             return self._decode_pil(img)
 
 
+class ClusterImageFolderDataset(Dataset): # nouveau > va regarder les données direct sur le clusyer (pas grand chose de spécial sinon, à part pas de sharding/download)
+    """Dataset direct sur arborescence ImageFolder du cluster (sans manifestes ni dataset.bin)."""
+
+    IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
+
+    def __init__(
+        self,
+        samples: list[tuple[Path, int]],
+        transform: A.Compose | None = None,
+        decode_min_side: int = 224,
+    ) -> None:
+        self.samples = samples
+        self.transform = transform
+        self.decode_min_side = decode_min_side
+
+    def __len__(self) -> int:
+        return len(self.samples)
+
+    def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor]:
+        image_path, label = self.samples[idx]
+        with Image.open(image_path) as img:
+            if self.decode_min_side > 0:
+                img.draft("RGB", (self.decode_min_side, self.decode_min_side))
+            arr = np.array(img.convert("RGB"), dtype=np.uint8)
+
+        if self.transform is not None:
+            image_tensor = self.transform(image=arr)["image"]
+        else:
+            image_tensor = torch.from_numpy(arr).permute(2, 0, 1).float() / 255.0
+
+        return image_tensor, torch.tensor(label, dtype=torch.long)
+
+
+def _scan_cluster_imagefolder(
+    images_dir: str | Path,
+    val_ratio: float = 0.2,
+    seed: int = 42,
+) -> tuple[list[tuple[Path, int]], list[tuple[Path, int]], dict[str, int]]:
+    """Parcourt <images_dir>/<espece>/*.jpg et effectue un découpage déterministe train/val."""
+    root = Path(images_dir)
+    if not is_cluster_dataset_present(root):
+        raise FileNotFoundError(
+            f"[Mode Cluster] Répertoire d'images introuvable ou vide : {root.resolve()}"
+        )
+
+    class_dirs = sorted(d for d in root.iterdir() if d.is_dir() and not d.name.startswith("."))
+    class_to_idx = {d.name: idx for idx, d in enumerate(class_dirs)}
+
+    all_samples: list[tuple[Path, int]] = []
+    for cdir in class_dirs:
+        label = class_to_idx[cdir.name]
+        for f in sorted(cdir.iterdir()):
+            if f.is_file() and f.suffix.lower() in ClusterImageFolderDataset.IMAGE_EXTS:
+                all_samples.append((f, label))
+
+    if not all_samples:
+        raise RuntimeError(f"[Mode Cluster] Aucune image valide trouvée dans : {root.resolve()}")
+
+    rng = np.random.default_rng(seed)
+    perm = rng.permutation(len(all_samples))
+    val_count = int(len(all_samples) * val_ratio)
+    val_samples = [all_samples[i] for i in perm[:val_count]]
+    train_samples = [all_samples[i] for i in perm[val_count:]]
+    return train_samples, val_samples, class_to_idx
+
+
 def create_dataloaders(
     manifests_dir: str | Path,
     train_transform: A.Compose,
     val_transform: A.Compose,
     loader_cfg: LoaderConfig,
     is_distributed: bool = False,
-) -> tuple[DataLoader, DataLoader]:
-    """Instancie les DataLoaders d'entraînement et de validation (mono-GPU ou DDP multi-GPU)."""
-    manifests_root = Path(manifests_dir)
+    cluster_mode: bool = False,
+    images_dir: str | Path | None = None,
+    val_ratio: float = 0.2,
+    seed: int = 42,
+    class_map_out_dir: str | Path | None = None,
+) -> tuple[DataLoader, DataLoader, int | None]:
+    """Instancie les DataLoaders d'entraînement et de validation (local binaires ou cluster ImageFolder)."""
+    detected_num_classes: int | None = None
 
-    train_dataset = MarineSpeciesDataset(
-        manifest_path=manifests_root / "train.csv",
-        transform=train_transform,
-        decode_min_side=loader_cfg.decode_min_side,
-    )
-    val_dataset = MarineSpeciesDataset(
-        manifest_path=manifests_root / "val.csv",
-        transform=val_transform,
-        decode_min_side=loader_cfg.decode_min_side,
-    )
+    if cluster_mode:
+        target_dir = images_dir or manifests_dir
+        train_samples, val_samples, class_to_idx = _scan_cluster_imagefolder(
+            images_dir=target_dir,
+            val_ratio=val_ratio,
+            seed=seed,
+        )
+        detected_num_classes = len(class_to_idx)
+
+        # Sauvegarde optionnelle de class_to_idx.json dans logs_dir pour scripts/03_evaluate.py
+        if class_map_out_dir is not None:
+            out_dir = Path(class_map_out_dir)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            map_path = out_dir / "class_to_idx.json"
+            if not map_path.exists():
+                with open(map_path, mode="w", encoding="utf-8") as f:
+                    json.dump(class_to_idx, f, indent=2, ensure_ascii=False)
+
+        train_dataset: Dataset = ClusterImageFolderDataset(
+            samples=train_samples,
+            transform=train_transform,
+            decode_min_side=loader_cfg.decode_min_side,
+        )
+        val_dataset: Dataset = ClusterImageFolderDataset(
+            samples=val_samples,
+            transform=val_transform,
+            decode_min_side=loader_cfg.decode_min_side,
+        )
+    else:
+        manifests_root = Path(manifests_dir)
+        if not is_local_dataset_present(manifests_root):
+            raise FileNotFoundError(
+                f"Manifestes locaux introuvables dans {manifests_root.resolve()}. "
+                "Exécutez d'abord scripts/01_telecharger_et_couper.py (et 01b_pack_shard.py) ou passez --cluster."
+            )
+
+        train_dataset = MarineSpeciesDataset(
+            manifest_path=manifests_root / "train.csv",
+            transform=train_transform,
+            decode_min_side=loader_cfg.decode_min_side,
+        )
+        val_dataset = MarineSpeciesDataset(
+            manifest_path=manifests_root / "val.csv",
+            transform=val_transform,
+            decode_min_side=loader_cfg.decode_min_side,
+        )
 
     train_sampler = DistributedSampler(train_dataset, shuffle=True) if is_distributed else None
     val_sampler = DistributedSampler(val_dataset, shuffle=False) if is_distributed else None
@@ -219,4 +351,4 @@ def create_dataloaders(
         drop_last=False,
         **worker_kwargs,
     )
-    return train_loader, val_loader
+    return train_loader, val_loader, detected_num_classes

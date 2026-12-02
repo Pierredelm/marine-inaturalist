@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 
 os.environ.setdefault("NO_ALBUMENTATIONS_UPDATE", "1")
+os.environ.setdefault("MPLBACKEND", "Agg")
 
 import argparse
 from collections import Counter, defaultdict
@@ -64,9 +65,16 @@ class ModelEvaluator:
         self.logs_dir = Path(cfg["paths"]["logs_dir"])
         self.logs_dir.mkdir(parents=True, exist_ok=True)
 
-        class_map_path = self.manifests_dir / "class_to_idx.json"
-        if not class_map_path.exists():
-            raise FileNotFoundError(f"Fichier de correspondance des classes introuvable : {class_map_path.resolve()}")
+        # Recherche class_to_idx.json dans logs_dir (mode cluster) puis dans manifests_dir (mode local)
+        candidate_maps = [
+            self.logs_dir / "class_to_idx.json",
+            self.manifests_dir / "class_to_idx.json",
+        ]
+        class_map_path = next((p for p in candidate_maps if p.exists()), None)
+        if class_map_path is None:
+            raise FileNotFoundError(
+                f"Fichier de correspondance des classes introuvable dans : {[str(p) for p in candidate_maps]}"
+            )
 
         with open(class_map_path, mode="r", encoding="utf-8") as f:
             class_to_idx: dict[str, int] = json.load(f)
@@ -189,8 +197,13 @@ class ModelEvaluator:
         print(f"\nRapport complet par espèce enregistré dans : {report_path}")
 
     @torch.no_grad()
-    def predict_test(self, test_dir: Path, output_csv: Path) -> None:
-        """Génère le fichier de soumission CSV à partir d'un répertoire d'images non étiquetées."""
+    def predict_test(
+        self,
+        test_dir: Path,
+        output_csv: Path,
+        header: tuple[str, str] = ("id", "label"),
+    ) -> None:
+        """Génère le fichier de soumission CSV Kaggle (id, entier de classe) depuis le jeu de test."""
         test_ds = UnlabeledImageDataset(
             test_dir,
             transform=self.val_transform,
@@ -207,15 +220,14 @@ class ModelEvaluator:
         output_csv.parent.mkdir(parents=True, exist_ok=True)
         with open(output_csv, mode="w", newline="", encoding="utf-8") as f:
             writer = csv.writer(f)
-            writer.writerow(["id", "predicted"])
+            writer.writerow(list(header))
             for images, image_ids in tqdm(loader, desc="Inférence [Test]", unit="batch"):
                 images = images.to(self.ctx.device, memory_format=self.memory_format, non_blocking=True)
                 with self.ctx.autocast():
                     logits = self.model(images)
                 preds = logits.argmax(dim=1).cpu().tolist()
                 for img_id, pred_idx in zip(image_ids, preds):
-                    species_name = self.idx_to_class[pred_idx].replace("_", " ")
-                    writer.writerow([img_id, species_name])
+                    writer.writerow([img_id, int(pred_idx)])
 
         print(f"{len(test_ds):,} prédictions de test enregistrées dans : {output_csv}")
 
@@ -233,7 +245,13 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--mode", choices=["val", "test"], default="val", help="Mode d'exécution : val ou test.")
     parser.add_argument("--test-dir", type=Path, default=None, help="Répertoire d'images de test non étiquetées.")
-    parser.add_argument("--output-csv", type=Path, default=Path("submission.csv"), help="Fichier CSV de sortie.")
+    parser.add_argument("--output-csv", type=Path, default=None, help="Fichier CSV de sortie.")
+    parser.add_argument(
+        "--csv-header",
+        type=str,
+        default="id,label",
+        help="En-tête des 2 colonnes CSV Kaggle (ex: 'id,label' ou 'imgname,label').",
+    )
     return parser.parse_args()
 
 
@@ -243,6 +261,10 @@ def main() -> None:
     cfg = load_config(args.config, data_root_override=args.data_root)
     model_name = get_model_name(cfg)
     ckpt = args.checkpoint or (Path(cfg["paths"]["checkpoints_dir"]) / f"{model_name}_best.pt")
+    submissions_dir = Path(cfg["paths"].get("submissions_dir", "dce_outputs/submissions"))
+    out_csv = args.output_csv or (submissions_dir / "submission.csv")
+    cols = tuple(c.strip() for c in args.csv_header.split(",")[:2])
+    header = (cols[0], cols[1]) if len(cols) == 2 else ("id", "label")
 
     evaluator = ModelEvaluator(cfg=cfg, checkpoint_path=ckpt)
     try:
@@ -251,7 +273,7 @@ def main() -> None:
         else:
             if args.test_dir is None:
                 raise ValueError("L'argument --test-dir est obligatoire lorsque --mode test est sélectionné.")
-            evaluator.predict_test(test_dir=args.test_dir, output_csv=args.output_csv)
+            evaluator.predict_test(test_dir=args.test_dir, output_csv=out_csv, header=header)
     finally:
         evaluator.close()
 

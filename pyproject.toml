@@ -27,7 +27,7 @@ dev = [
 ]
 
 [tool.setuptools.packages.find]
-include = ["src*"]
+include = ["src*", "torchtmpl*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

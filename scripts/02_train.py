@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 
 os.environ.setdefault("NO_ALBUMENTATIONS_UPDATE", "1")  # Évite le contrôle réseau PyPI au spawn des workers
+os.environ.setdefault("MPLBACKEND", "Agg")  # Garantit un backend sans affichage graphique (SSH / SLURM)
 
 import argparse
 from dataclasses import replace
@@ -100,6 +101,7 @@ class ExperimentRunner:
         self.args = args
         self.raw_cfg = load_config(args.config, data_root_override=args.data_root)
         self.seed = int(self.raw_cfg["data"]["seed"])
+        self.cluster_mode = bool(getattr(args, "cluster", False))
 
         self.transform_cfg = TransformConfig.from_dict(self.raw_cfg)
         loader_cfg = LoaderConfig.from_dict(self.raw_cfg)
@@ -121,13 +123,26 @@ class ExperimentRunner:
             seed_everything(self.seed + ctx.rank)
 
             t_builder = MarineTransformBuilder(self.transform_cfg)
-            train_loader, val_loader = create_dataloaders(
-                manifests_dir=self.raw_cfg["paths"]["manifests_dir"],
+            paths_cfg = self.raw_cfg.get("paths", {})
+            data_cfg = self.raw_cfg.get("data", {})
+
+            train_loader, val_loader, detected_num_classes = create_dataloaders(
+                manifests_dir=paths_cfg.get("manifests_dir", "manifests"),
                 train_transform=t_builder.build_train(),
                 val_transform=t_builder.build_val(),
                 loader_cfg=self.loader_cfg,
                 is_distributed=ctx.is_distributed,
+                cluster_mode=self.cluster_mode,
+                images_dir=paths_cfg.get("images_dir", paths_cfg.get("data_root")),
+                val_ratio=float(data_cfg.get("val_ratio", 0.2)),
+                seed=self.seed,
+                class_map_out_dir=self.train_cfg.logs_dir if ctx.is_main_process else None,
             )
+
+            # En mode cluster, ajuste num_classes au nombre réel de dossiers d'espèces détectés
+            if detected_num_classes is not None:
+                self.raw_cfg.setdefault("data", {})["num_classes"] = detected_num_classes
+
             if ctx.device.type == "cuda":
                 train_loader = CudaPrefetcher(train_loader, ctx.device, self.train_cfg.channels_last)
                 val_loader = CudaPrefetcher(val_loader, ctx.device, self.train_cfg.channels_last)
@@ -140,10 +155,12 @@ class ExperimentRunner:
             )
 
             if ctx.is_main_process:
+                mode_label = "Cluster ImageFolder (sans shard)" if self.cluster_mode else "Local (manifestes / dataset.bin)"
+                print(f"Mode données    : {mode_label}")
                 print(f"Périphérique    : {ctx.device} (DDP={ctx.is_distributed}, world_size={ctx.world_size})")
                 print(
                     f"Modèle          : {get_model_name(self.raw_cfg)} "
-                    f"({model.num_trainable_params:,} paramètres entraînables)"
+                    f"({model.num_trainable_params:,} paramètres entraînables | {model.config.num_classes} classes)"
                 )
                 print(f"Train / Val     : {len(train_loader.dataset):,} / {len(val_loader.dataset):,} images")
                 print(
@@ -157,7 +174,7 @@ class ExperimentRunner:
             cleanup_device(ctx)
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args() -> argparse.Namespace: #ajout flag cluster (pas sharding/download)
     """Analyse les arguments de la ligne de commande."""
     parser = argparse.ArgumentParser(description="Entraîne le classifieur d'espèces marines Marine iNaturalist.")
     parser.add_argument("--config", type=Path, default=Path("configs/default.yaml"), help="Chemin du fichier YAML.")
@@ -166,6 +183,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--batch-size", type=int, default=None, help="Surcharge de la taille de batch par GPU.")
     parser.add_argument("--num-workers", type=int, default=None, help="Surcharge du nombre de workers DataLoader.")
     parser.add_argument("--resume", type=Path, default=None, help="Chemin vers un checkpoint *_last.pt à reprendre.")
+    parser.add_argument(
+        "--cluster",
+        action="store_true",
+        help="Lit directement le dossier ImageFolder monté sur le cluster (sans téléchargement ni shard binaire).",
+    )
     return parser.parse_args()
 
 
