@@ -11,9 +11,10 @@ def makejob(commit_id, configpath, nruns):
 
 #SBATCH --job-name=marine-inaturalist
 #SBATCH --nodes=1
-#SBATCH --partition=gpu_prod_night
-#SBATCH --time=06:00:00
-#SBATCH --exclude=tx[09-16]
+#SBATCH --gres=gpu:1
+#SBATCH --partition=gpu_prod_long
+#SBATCH --time=16:00:00
+#SBATCH --exclude=sh00,sh[10-19]
 #SBATCH --output=dce_outputs/slurm/slurm-%A_%a.out
 #SBATCH --error=dce_outputs/slurm/slurm-%A_%a.err
 #SBATCH --array=1-{nruns}
