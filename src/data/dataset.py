@@ -220,7 +220,7 @@ class ClusterImageFolderDataset(Dataset):
         samples: list[tuple[str, int]],
         transform: A.Compose | None = None,
         decode_min_side: int = 224,
-        io_threads: int = 8,
+        io_threads: int = 16,
     ) -> None:
         self.samples = samples
         self.transform = transform
