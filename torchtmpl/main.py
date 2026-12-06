@@ -49,6 +49,12 @@ def main() -> None:
     parser.add_argument("--num-workers", type=int, default=None, help="Surcharge optionnelle de num_workers.")
     parser.add_argument("--max-samples", type=int, default=None, help="Limite le nombre d'images (test rapide).")
     parser.add_argument("--resume", type=Path, default=None, help="Chemin vers un checkpoint *_last.pt.")
+    parser.add_argument(
+        "--init-from",
+        type=Path,
+        default=None,
+        help="Charge uniquement les poids d'un checkpoint .pt pour repartir à l'epoch 1.",
+    )
     parser.add_argument("--checkpoint", type=Path, default=None, help="Checkpoint à évaluer en mode test.")
     parser.add_argument("--test-dir", type=Path, default=None, help="Dossier d'images test non étiquetées.")
     parser.add_argument("--output-csv", type=Path, default=None, help="CSV de sortie en mode test.")

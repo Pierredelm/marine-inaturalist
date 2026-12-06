@@ -133,6 +133,8 @@ class ExperimentRunner:
         train_cfg = TrainConfig.from_dict(self.raw_cfg)
         if args.epochs is not None:
             train_cfg = replace(train_cfg, epochs=args.epochs)
+        if self.max_samples is not None and int(self.max_samples) > 0:
+            train_cfg = replace(train_cfg, val_every=1)
         self.train_cfg = train_cfg
         self.use_cuda_prefetcher = bool(self.raw_cfg.get("train", {}).get("use_cuda_prefetcher", False))
 
@@ -190,7 +192,12 @@ class ExperimentRunner:
                 )
                 print("-" * 72)
 
-            trainer.fit(train_loader, val_loader, resume_path=self.args.resume)
+            trainer.fit(
+                train_loader,
+                val_loader,
+                resume_path=self.args.resume,
+                init_from_path=getattr(self.args, "init_from", None),
+            )
         finally:
             cleanup_device(ctx)
 
@@ -205,6 +212,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--num-workers", type=int, default=None, help="Surcharge du nombre de workers DataLoader.")
     parser.add_argument("--max-samples", type=int, default=None, help="Limite le nombre d'images (test rapide).")
     parser.add_argument("--resume", type=Path, default=None, help="Chemin vers un checkpoint *_last.pt à reprendre.")
+    parser.add_argument(
+        "--init-from",
+        type=Path,
+        default=None,
+        help="Charge uniquement les poids d'un checkpoint .pt pour repartir à l'epoch 1.",
+    )
     parser.add_argument(
         "--cluster",
         action="store_true",

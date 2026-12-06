@@ -99,6 +99,14 @@ class ModelEvaluator:
             raise FileNotFoundError(f"Checkpoint introuvable : {checkpoint_path.resolve()}")
 
         payload = torch.load(checkpoint_path, map_location=self.ctx.device, weights_only=False)
+        ckpt_epoch = payload.get("epoch", "?")
+        ckpt_best_f1 = payload.get("best_metric", -1.0)
+        print(
+            f"Checkpoint chargé : {checkpoint_path.resolve()} "
+            f"(epoch={ckpt_epoch} | best_macro_f1={ckpt_best_f1:.4f})",
+            flush=True,
+        )
+
         self.channels_last = bool(cfg.get("train", {}).get("channels_last", True)) and self.ctx.device.type == "cuda"
         self.memory_format = torch.channels_last if self.channels_last else torch.contiguous_format
 

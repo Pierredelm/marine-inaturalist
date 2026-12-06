@@ -92,7 +92,13 @@ class BaseTrainer(ABC):
         """Évalue le modèle sur le DataLoader de validation sans calcul de gradient."""
 
     @abstractmethod
-    def fit(self, train_loader: DataLoader, val_loader: DataLoader, resume_path: Path | None = None) -> None:
+    def fit(
+        self,
+        train_loader: DataLoader,
+        val_loader: DataLoader,
+        resume_path: Path | None = None,
+        init_from_path: Path | None = None,
+    ) -> None:
         """Pilote l'entraînement multi-epochs avec sauvegarde atomique et reprise optionnelle."""
 
 
@@ -361,6 +367,7 @@ class MarineTrainer(BaseTrainer):
         train_loader: DataLoader,
         val_loader: DataLoader,
         resume_path: Path | None = None,
+        init_from_path: Path | None = None,
     ) -> None:
         """Exécute la boucle d'entraînement sur toutes les epochs avec sauvegarde atomique."""
         start_epoch = 1
@@ -391,6 +398,17 @@ class MarineTrainer(BaseTrainer):
                 print(
                     f"Reprise depuis {resume_path} -> démarrage à l'epoch {start_epoch} "
                     f"(meilleur Macro-F1={best_f1:.4f})"
+                )
+        elif init_from_path is not None:
+            init_state = self.ckpt_manager.load(
+                checkpoint_path=init_from_path,
+                model=self.model,
+                device=self.ctx.device,
+            )
+            if self.ctx.is_main_process:
+                print(
+                    f"Poids initialisés depuis {init_from_path} (epoch source={init_state.start_epoch - 1}) "
+                    f"-> démarrage propre à l'epoch 1 (best.pt sera mis à jour)"
                 )
 
         try:

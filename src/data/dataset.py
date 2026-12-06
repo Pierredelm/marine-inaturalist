@@ -118,6 +118,70 @@ def _pack_paths_and_labels(
     return paths_buf, offsets, labels
 
 
+def _stratified_subset_indices(dataset: Dataset, target_size: int, seed: int) -> list[int]:
+    """Sélectionne un sous-ensemble couvrant équitablement toutes les espèces du dataset."""
+    if hasattr(dataset, "labels") and getattr(dataset, "labels") is not None:
+        labels_arr = np.asarray(getattr(dataset, "labels"), dtype=np.int64)
+    elif hasattr(dataset, "samples") and getattr(dataset, "samples") is not None:
+        samples = getattr(dataset, "samples")
+        labels_arr = np.asarray(
+            [int(s.label) if hasattr(s, "label") else int(s[1]) for s in samples],
+            dtype=np.int64,
+        )
+    else:
+        total = len(dataset)  # type: ignore[arg-type]
+        rng = np.random.default_rng(seed)
+        return rng.choice(total, size=min(total, target_size), replace=False).tolist()
+
+    total = int(len(labels_arr))
+    if target_size >= total:
+        return list(range(total))
+
+    order = np.argsort(labels_arr, kind="stable")
+    sorted_labels = labels_arr[order]
+    _, start_idx, counts = np.unique(sorted_labels, return_index=True, return_counts=True)
+    num_classes = int(len(counts))
+
+    # Répartition équilibrée (water-filling) : garantit des exemples pour chacune des 2 185 espèces
+    sort_by_count = np.argsort(counts)
+    quotas = np.zeros(num_classes, dtype=np.int64)
+    remaining_budget = int(target_size)
+    for rank_idx, cls_pos in enumerate(sort_by_count):
+        classes_left = num_classes - rank_idx
+        fair_share = remaining_budget // classes_left
+        take = min(int(counts[cls_pos]), fair_share)
+        quotas[cls_pos] = take
+        remaining_budget -= take
+
+    if remaining_budget > 0:
+        for cls_pos in sort_by_count[::-1]:
+            if remaining_budget <= 0:
+                break
+            spare = int(counts[cls_pos]) - int(quotas[cls_pos])
+            if spare > 0:
+                add = min(spare, remaining_budget)
+                quotas[cls_pos] += add
+                remaining_budget -= add
+
+    rng = np.random.default_rng(seed)
+    chosen_chunks: list[np.ndarray] = []
+    for cls_pos in range(num_classes):
+        q = int(quotas[cls_pos])
+        if q <= 0:
+            continue
+        s = int(start_idx[cls_pos])
+        c = int(counts[cls_pos])
+        cls_indices = order[s : s + c]
+        if q >= c:
+            chosen_chunks.append(cls_indices)
+        else:
+            chosen_chunks.append(rng.choice(cls_indices, size=q, replace=False))
+
+    selected = np.concatenate(chosen_chunks)
+    rng.shuffle(selected)
+    return selected.tolist()
+
+
 class BaseManifestDataset(Dataset, ABC):
     """Classe de base abstraite pour les datasets indexés par un manifeste CSV."""
 
@@ -410,10 +474,8 @@ def _scan_cluster_imagefolder(
             )
         class_to_idx = {name: idx for idx, name in enumerate(class_names)}
 
-        # En mode test rapide (--max-samples), arrête le scan dès qu'assez d'images sont collectées
-        early_stop_limit = int(max_samples * 2.5) if (max_samples is not None and max_samples > 0) else None
         print(
-            f"[Mode Cluster] Scan rapide de {len(class_names)} dossiers d'espèces dans {root}...",
+            f"[Mode Cluster] Scan complet de {len(class_names)} dossiers d'espèces dans {root}...",
             flush=True,
         )
 
@@ -436,15 +498,8 @@ def _scan_cluster_imagefolder(
                     flush=True,
                 )
 
-            if early_stop_limit is not None and len(rel_records) >= early_stop_limit:
-                print(
-                    f"[Mode Cluster] Arrêt anticipé du scan ({len(rel_records)} images pour --max-samples={max_samples}).",
-                    flush=True,
-                )
-                break
-
-        # Sauvegarde l'index complet dans dce_outputs/logs/ pour accélérer les prochains runs
-        if early_stop_limit is None and cache_path is not None:
+        # Sauvegarde l'index complet dans dce_outputs/logs/ pour accélérer tous les prochains runs
+        if cache_path is not None:
             cache_path.parent.mkdir(parents=True, exist_ok=True)
             with open(cache_path, mode="w", encoding="utf-8") as f:
                 json.dump({"class_to_idx": class_to_idx, "samples": rel_records}, f, ensure_ascii=False)
@@ -544,12 +599,14 @@ def create_dataloaders(
             decode_min_side=loader_cfg.decode_min_side,
         )
 
-    # Sous-échantillonnage rapide pour les tests de fumée (smoke tests)
+    # Sous-échantillonnage stratifié sur toutes les classes pour les runs réduits (--max-samples)
     if max_samples is not None and max_samples > 0:
         train_limit = min(len(train_dataset), max_samples)
-        val_limit = min(len(val_dataset), max(loader_cfg.batch_size, max_samples // 4))
-        train_dataset = Subset(train_dataset, list(range(train_limit)))
-        val_dataset = Subset(val_dataset, list(range(val_limit)))
+        val_limit = min(len(val_dataset), max(loader_cfg.batch_size, max_samples // 5))
+        train_sub_idx = _stratified_subset_indices(train_dataset, train_limit, seed=seed)
+        val_sub_idx = _stratified_subset_indices(val_dataset, val_limit, seed=seed + 1)
+        train_dataset = Subset(train_dataset, train_sub_idx)
+        val_dataset = Subset(val_dataset, val_sub_idx)
 
     train_sampler = DistributedSampler(train_dataset, shuffle=True) if is_distributed else None
     val_sampler = DistributedSampler(val_dataset, shuffle=False) if is_distributed else None
