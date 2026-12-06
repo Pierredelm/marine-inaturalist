@@ -26,7 +26,7 @@ import torch
 from torch.utils.data import DataLoader, Dataset
 from tqdm import tqdm
 
-from src.data.dataset import MarineSpeciesDataset, _worker_init_fn
+from src.data.dataset import LoaderConfig, MarineSpeciesDataset, _worker_init_fn, create_dataloaders
 from src.data.transforms import MarineTransformBuilder, TransformConfig
 from src.models import build_model, get_model_name
 from src.utils.config import load_config
@@ -137,25 +137,42 @@ class ModelEvaluator:
 
     @torch.no_grad()
     def evaluate_validation(self) -> None:
-        """Évalue le modèle sur val.csv et génère le rapport détaillé par espèce."""
-        val_dataset = MarineSpeciesDataset(
-            self.manifests_dir / "val.csv",
-            transform=self.val_transform,
-            decode_min_side=self.decode_min_side,
-        )
-        worker_kwargs: dict[str, Any] = (
-            {"worker_init_fn": _worker_init_fn, "persistent_workers": True}
-            if self.num_workers > 0
-            else {}
-        )
-        loader = DataLoader(
-            val_dataset,
-            batch_size=self.batch_size,
-            shuffle=False,
-            num_workers=self.num_workers,
-            pin_memory=(self.ctx.device.type == "cuda"),
-            **worker_kwargs,
-        )
+        """Évalue le modèle sur val.csv (ou le split cluster déterministe) et génère le rapport par espèce."""
+        val_csv_path = self.manifests_dir / "val.csv"
+        if val_csv_path.exists():
+            val_dataset = MarineSpeciesDataset(
+                val_csv_path,
+                transform=self.val_transform,
+                decode_min_side=self.decode_min_side,
+            )
+            worker_kwargs: dict[str, Any] = (
+                {"worker_init_fn": _worker_init_fn, "persistent_workers": False}
+                if self.num_workers > 0
+                else {}
+            )
+            loader = DataLoader(
+                val_dataset,
+                batch_size=self.batch_size,
+                shuffle=False,
+                num_workers=self.num_workers,
+                pin_memory=(self.ctx.device.type == "cuda"),
+                **worker_kwargs,
+            )
+        else:
+            paths_cfg = self.cfg.get("paths", {})
+            data_cfg = self.cfg.get("data", {})
+            _, loader, _ = create_dataloaders(
+                manifests_dir=paths_cfg.get("manifests_dir", "dce_outputs/logs"),
+                train_transform=self.val_transform,
+                val_transform=self.val_transform,
+                loader_cfg=LoaderConfig.from_dict(self.cfg),
+                is_distributed=False,
+                cluster_mode=True,
+                images_dir=paths_cfg.get("images_dir", paths_cfg.get("data_root")),
+                val_ratio=float(data_cfg.get("val_ratio", 0.05)),
+                seed=int(data_cfg.get("seed", 42)),
+                class_map_out_dir=None,
+            )
 
         num_classes = len(self.idx_to_class)
         dev = self.ctx.device
@@ -259,7 +276,7 @@ class ModelEvaluator:
             decode_min_side=self.decode_min_side,
         )
         worker_kwargs: dict[str, Any] = (
-            {"worker_init_fn": _worker_init_fn, "persistent_workers": True}
+            {"worker_init_fn": _worker_init_fn, "persistent_workers": False}
             if self.num_workers > 0
             else {}
         )

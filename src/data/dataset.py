@@ -6,6 +6,7 @@ from abc import ABC, abstractmethod
 from concurrent.futures import ThreadPoolExecutor
 import csv
 from dataclasses import dataclass
+import gc
 import io
 import json
 import os
@@ -90,6 +91,31 @@ def is_cluster_dataset_present(images_dir: str | Path) -> bool:
             if entry.is_dir(follow_symlinks=True) and not entry.name.startswith("."):
                 return True
     return False
+
+
+def _pack_paths_and_labels(
+    rel_paths: list[str],
+    raw_labels: list[int],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Compacte les chemins et labels en tableaux NumPy contigus sans objets Python par échantillon."""
+    n = len(rel_paths)
+    offsets = np.empty(n + 1, dtype=np.int64)
+    offsets[0] = 0
+    encoded_chunks: list[bytes] = []
+    pos = 0
+    for i, p in enumerate(rel_paths):
+        b = p.encode("utf-8")
+        encoded_chunks.append(b)
+        pos += len(b)
+        offsets[i + 1] = pos
+
+    joined = b"".join(encoded_chunks)
+    del encoded_chunks
+    paths_buf = np.frombuffer(joined, dtype=np.uint8).copy()
+    del joined
+    labels = np.asarray(raw_labels, dtype=np.int32)
+    gc.collect()
+    return paths_buf, offsets, labels
 
 
 class BaseManifestDataset(Dataset, ABC):
@@ -217,17 +243,43 @@ class ClusterImageFolderDataset(Dataset):
 
     def __init__(
         self,
-        samples: list[tuple[str, int]],
+        samples: list[tuple[str, int]] | None = None,
         transform: A.Compose | None = None,
         decode_min_side: int = 224,
         io_threads: int = 16,
+        paths_buf: np.ndarray | None = None,
+        offsets: np.ndarray | None = None,
+        labels: np.ndarray | None = None,
+        indices: np.ndarray | None = None,
+        root_prefix: str = "",
     ) -> None:
-        self.samples = samples
+        if paths_buf is not None and offsets is not None and labels is not None:
+            self.paths_buf = paths_buf
+            self.offsets = offsets
+            self.all_labels = labels
+        elif samples is not None:
+            rel_paths = [p for p, _ in samples]
+            raw_labels = [int(lbl) for _, lbl in samples]
+            self.paths_buf, self.offsets, self.all_labels = _pack_paths_and_labels(rel_paths, raw_labels)
+            del rel_paths, raw_labels
+            gc.collect()
+        else:
+            raise ValueError("ClusterImageFolderDataset requiert soit (paths_buf, offsets, labels), soit samples.")
+
+        self.indices = indices
+        self.root_prefix = root_prefix if (not root_prefix or root_prefix.endswith("/")) else f"{root_prefix}/"
         self.transform = transform
         self.decode_min_side = decode_min_side
         self.io_threads = max(1, io_threads)
         self._io_pool: ThreadPoolExecutor | None = None
         Image.init()  # Pré-initialise les codecs PIL avant toute exécution multi-thread
+
+    @property
+    def labels(self) -> np.ndarray:
+        """Retourne le vecteur d'étiquettes de ce sous-ensemble (train ou val)."""
+        if self.indices is not None:
+            return self.all_labels[self.indices]
+        return self.all_labels
 
     def __getstate__(self) -> dict[str, Any]:
         """Exclut le ThreadPoolExecutor lors de la sérialisation vers les workers DataLoader."""
@@ -253,11 +305,20 @@ class ClusterImageFolderDataset(Dataset):
         return self._io_pool
 
     def __len__(self) -> int:
-        return len(self.samples)
+        return int(len(self.indices)) if self.indices is not None else int(len(self.all_labels))
+
+    def _get_path_and_label(self, idx: int) -> tuple[str, int]:
+        """Décode à la volée le chemin UTF-8 depuis paths_buf sans Copy-on-Write entre workers."""
+        sample_idx = int(self.indices[idx]) if self.indices is not None else idx
+        start = int(self.offsets[sample_idx])
+        end = int(self.offsets[sample_idx + 1])
+        rel_path = self.paths_buf[start:end].tobytes().decode("utf-8")
+        full_path = f"{self.root_prefix}{rel_path}" if self.root_prefix else rel_path
+        return full_path, int(self.all_labels[sample_idx])
 
     def _fetch_and_decode(self, idx: int) -> tuple[np.ndarray, int]:
         """Lit un fichier compressé en un seul appel NFS et le décode en NumPy RGB uint8 (GIL relâché)."""
-        image_path, label = self.samples[idx]
+        image_path, label = self._get_path_and_label(idx)
 
         # Lit le fichier compressé en un seul appel contigu sur NFS (réduit les aller-retours RPC)
         with open(image_path, "rb") as f:
@@ -299,7 +360,7 @@ def _scan_cluster_imagefolder(
     seed: int = 42,
     cache_dir: str | Path | None = None,
     max_samples: int | None = None,
-) -> tuple[list[tuple[str, int]], list[tuple[str, int]], dict[str, int]]:
+) -> tuple[str, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, dict[str, int]]:
     """Parcourt rapidement <images_dir>/<espece> via os.scandir (sans appels stat() NFS coûteux)."""
     root = Path(images_dir)
     root_str = str(root)
@@ -311,7 +372,30 @@ def _scan_cluster_imagefolder(
         with open(cache_path, mode="r", encoding="utf-8") as f:
             cached = json.load(f)
         class_to_idx: dict[str, int] = cached["class_to_idx"]
-        all_samples = [(f"{root_str}/{rel_path}", int(label)) for rel_path, label in cached["samples"]]
+        raw_samples = cached["samples"]
+        del cached
+        gc.collect()
+
+        n = len(raw_samples)
+        offsets = np.empty(n + 1, dtype=np.int64)
+        labels = np.empty(n, dtype=np.int32)
+        offsets[0] = 0
+        encoded_chunks: list[bytes] = []
+        pos = 0
+        for i, item in enumerate(raw_samples):
+            b = item[0].encode("utf-8")
+            encoded_chunks.append(b)
+            pos += len(b)
+            offsets[i + 1] = pos
+            labels[i] = int(item[1])
+        del raw_samples
+        gc.collect()
+
+        joined = b"".join(encoded_chunks)
+        del encoded_chunks
+        paths_buf = np.frombuffer(joined, dtype=np.uint8).copy()
+        del joined
+        gc.collect()
     else:
         if not is_cluster_dataset_present(root):
             raise FileNotFoundError(
@@ -333,7 +417,6 @@ def _scan_cluster_imagefolder(
             flush=True,
         )
 
-        all_samples: list[tuple[str, int]] = []
         rel_records: list[tuple[str, int]] = []
         valid_exts = ClusterImageFolderDataset.IMAGE_EXTS
 
@@ -345,19 +428,17 @@ def _scan_cluster_imagefolder(
                     if fentry.is_file(follow_symlinks=True):
                         ext = os.path.splitext(fentry.name)[1].lower()
                         if ext in valid_exts:
-                            all_samples.append((f"{cpath}/{fentry.name}", label))
-                            if early_stop_limit is None:
-                                rel_records.append((f"{cname}/{fentry.name}", label))
+                            rel_records.append((f"{cname}/{fentry.name}", label))
 
             if (i + 1) % 250 == 0:
                 print(
-                    f"  ... {i + 1}/{len(class_names)} dossiers parcourus ({len(all_samples):,} images)",
+                    f"  ... {i + 1}/{len(class_names)} dossiers parcourus ({len(rel_records):,} images)",
                     flush=True,
                 )
 
-            if early_stop_limit is not None and len(all_samples) >= early_stop_limit:
+            if early_stop_limit is not None and len(rel_records) >= early_stop_limit:
                 print(
-                    f"[Mode Cluster] Arrêt anticipé du scan ({len(all_samples)} images pour --max-samples={max_samples}).",
+                    f"[Mode Cluster] Arrêt anticipé du scan ({len(rel_records)} images pour --max-samples={max_samples}).",
                     flush=True,
                 )
                 break
@@ -367,17 +448,27 @@ def _scan_cluster_imagefolder(
             cache_path.parent.mkdir(parents=True, exist_ok=True)
             with open(cache_path, mode="w", encoding="utf-8") as f:
                 json.dump({"class_to_idx": class_to_idx, "samples": rel_records}, f, ensure_ascii=False)
-            print(f"[Mode Cluster] Index sauvegardé dans {cache_path} ({len(all_samples):,} images).", flush=True)
+            print(f"[Mode Cluster] Index sauvegardé dans {cache_path} ({len(rel_records):,} images).", flush=True)
 
-    if not all_samples:
+        paths_buf, offsets, labels = _pack_paths_and_labels(
+            [r[0] for r in rel_records],
+            [r[1] for r in rel_records],
+        )
+        del rel_records
+        gc.collect()
+
+    total_samples = int(len(labels))
+    if total_samples == 0:
         raise RuntimeError(f"[Mode Cluster] Aucune image valide trouvée dans : {root.resolve()}")
 
     rng = np.random.default_rng(seed)
-    perm = rng.permutation(len(all_samples))
-    val_count = max(1, int(len(all_samples) * val_ratio))
-    val_samples = [all_samples[i] for i in perm[:val_count]]
-    train_samples = [all_samples[i] for i in perm[val_count:]]
-    return train_samples, val_samples, class_to_idx
+    perm = rng.permutation(total_samples)
+    val_count = max(1, int(total_samples * val_ratio))
+    val_indices = np.ascontiguousarray(perm[:val_count], dtype=np.int64)
+    train_indices = np.ascontiguousarray(perm[val_count:], dtype=np.int64)
+    del perm
+    gc.collect()
+    return root_str, paths_buf, offsets, labels, train_indices, val_indices, class_to_idx
 
 
 def create_dataloaders(
@@ -398,7 +489,7 @@ def create_dataloaders(
 
     if cluster_mode:
         target_dir = images_dir or manifests_dir
-        train_samples, val_samples, class_to_idx = _scan_cluster_imagefolder(
+        root_prefix, paths_buf, offsets, labels, train_indices, val_indices, class_to_idx = _scan_cluster_imagefolder(
             images_dir=target_dir,
             val_ratio=val_ratio,
             seed=seed,
@@ -417,14 +508,22 @@ def create_dataloaders(
                     json.dump(class_to_idx, f, indent=2, ensure_ascii=False)
 
         train_dataset: Dataset = ClusterImageFolderDataset(
-            samples=train_samples,
             transform=train_transform,
             decode_min_side=loader_cfg.decode_min_side,
+            paths_buf=paths_buf,
+            offsets=offsets,
+            labels=labels,
+            indices=train_indices,
+            root_prefix=root_prefix,
         )
         val_dataset: Dataset = ClusterImageFolderDataset(
-            samples=val_samples,
             transform=val_transform,
             decode_min_side=loader_cfg.decode_min_side,
+            paths_buf=paths_buf,
+            offsets=offsets,
+            labels=labels,
+            indices=val_indices,
+            root_prefix=root_prefix,
         )
     else:
         manifests_root = Path(manifests_dir)
@@ -455,9 +554,18 @@ def create_dataloaders(
     train_sampler = DistributedSampler(train_dataset, shuffle=True) if is_distributed else None
     val_sampler = DistributedSampler(val_dataset, shuffle=False) if is_distributed else None
 
-    worker_kwargs: dict[str, Any] = (
+    train_worker_kwargs: dict[str, Any] = (
         {
             "persistent_workers": True,
+            "prefetch_factor": loader_cfg.prefetch_factor,
+            "worker_init_fn": _worker_init_fn,
+        }
+        if loader_cfg.num_workers > 0
+        else {}
+    )
+    val_worker_kwargs: dict[str, Any] = (
+        {
+            "persistent_workers": False,
             "prefetch_factor": loader_cfg.prefetch_factor,
             "worker_init_fn": _worker_init_fn,
         }
@@ -473,7 +581,7 @@ def create_dataloaders(
         num_workers=loader_cfg.num_workers,
         pin_memory=loader_cfg.pin_memory,
         drop_last=True,
-        **worker_kwargs,
+        **train_worker_kwargs,
     )
     val_loader = DataLoader(
         val_dataset,
@@ -483,6 +591,6 @@ def create_dataloaders(
         num_workers=loader_cfg.num_workers,
         pin_memory=loader_cfg.pin_memory,
         drop_last=False,
-        **worker_kwargs,
+        **val_worker_kwargs,
     )
     return train_loader, val_loader, detected_num_classes

@@ -10,7 +10,7 @@ paths:
 
 data:
   seed: 42
-  val_ratio: 0.20
+  val_ratio: 0.05
   image_size: 224          # Dimension cible (224x224) obtenue par redimensionnement complet (warp)
   decode_min_side: 224     # Cible de décodage rapide JPEG (draft) ; conserver >= image_size
   num_classes: 2185        # Mis à jour automatiquement selon les dossiers présents dans images_dir
@@ -20,17 +20,20 @@ model:
   in_channels: 3
   base_channels: 96
   dropout: 0.1
+  drop_path_rate: 0.15
 
 train:
   epochs: 25
+  val_every: 2
   batch_size: 192
-  num_workers: 8
-  prefetch_factor: 8
+  num_workers: 4
+  prefetch_factor: 2
   channels_last: true
-  lr: 1.5e-3
-  warmup_epochs: 2.0
+  lr: 6.0e-4
+  warmup_epochs: 1.0
   min_lr_ratio: 0.01
   weight_decay: 0.05
-  label_smoothing: 0.1
+  label_smoothing: 0.0
+  logit_adjust_tau: 0.75
   max_grad_norm: 1.0
   use_amp: true

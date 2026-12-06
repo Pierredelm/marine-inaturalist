@@ -4,14 +4,16 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, is_dataclass, replace
+import gc
 import math
 from pathlib import Path
 import time
 from typing import Any
 
+import numpy as np
 import torch
 import torch.nn as nn
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Subset
 from torch.utils.data.distributed import DistributedSampler
 from tqdm import tqdm
 
@@ -27,11 +29,13 @@ class TrainConfig:
     """Hyperparamètres de la boucle d'entraînement et des chemins de sortie."""
 
     epochs: int = 20
+    val_every: int = 1
     lr: float = 1e-3
     warmup_epochs: float = 1.0
     min_lr_ratio: float = 0.01
     weight_decay: float = 0.05
     label_smoothing: float = 0.1
+    logit_adjust_tau: float = 0.75
     max_grad_norm: float = 1.0
     use_amp: bool = True
     channels_last: bool = True
@@ -45,11 +49,13 @@ class TrainConfig:
         paths_cfg = cfg.get("paths", {})
         return cls(
             epochs=int(train_cfg.get("epochs", 20)),
+            val_every=int(train_cfg.get("val_every", 1)),
             lr=float(train_cfg.get("lr", 1e-3)),
             warmup_epochs=float(train_cfg.get("warmup_epochs", 1.0)),
             min_lr_ratio=float(train_cfg.get("min_lr_ratio", 0.01)),
             weight_decay=float(train_cfg.get("weight_decay", 0.05)),
             label_smoothing=float(train_cfg.get("label_smoothing", 0.1)),
+            logit_adjust_tau=float(train_cfg.get("logit_adjust_tau", 0.75)),
             max_grad_norm=float(train_cfg.get("max_grad_norm", 1.0)),
             use_amp=bool(train_cfg.get("use_amp", True)),
             channels_last=bool(train_cfg.get("channels_last", True)),
@@ -98,11 +104,15 @@ class MarineTrainer(BaseTrainer):
         model: BaseVisionClassifier,
         config: TrainConfig,
         device_ctx: DeviceContext,
+        class_counts: Any | None = None,
     ) -> None:
         super().__init__(model, config, device_ctx)
         self.criterion = nn.CrossEntropyLoss(label_smoothing=config.label_smoothing)
         self.optimizer = torch.optim.AdamW(self._build_param_groups(), lr=config.lr)
         self.scheduler: torch.optim.lr_scheduler.LRScheduler | None = None
+        self.logit_adjustment: torch.Tensor | None = None
+        if class_counts is not None:
+            self._set_logit_adjustment(class_counts)
 
         self.use_bf16 = bool(
             config.use_amp
@@ -121,6 +131,58 @@ class MarineTrainer(BaseTrainer):
         self.ckpt_manager = CheckpointManager(config.checkpoints_dir, prefix=model_prefix)
         self.logger = ExperimentLogger(config.logs_dir, enabled=self.ctx.is_main_process)
         self.skipped_steps = 0
+
+    def _extract_class_counts(self, dataset: Any) -> torch.Tensor | None:
+        """Extrait les effectifs par classe depuis le dataset d'entraînement (sans itérer sur les images)."""
+        indices: Any = None
+        ds = dataset
+        while isinstance(ds, Subset):
+            if indices is None:
+                indices = np.asarray(ds.indices, dtype=np.int64)
+            else:
+                indices = np.asarray(ds.indices, dtype=np.int64)[indices]
+            ds = ds.dataset
+
+        raw_labels: np.ndarray | None = None
+        if hasattr(ds, "labels") and ds.labels is not None:
+            raw_labels = np.asarray(ds.labels, dtype=np.int64)
+        elif hasattr(ds, "targets") and ds.targets is not None:
+            raw_labels = np.asarray(ds.targets, dtype=np.int64)
+        elif hasattr(ds, "samples") and ds.samples is not None:
+            raw_labels = np.asarray([int(item[1]) for item in ds.samples], dtype=np.int64)
+
+        if raw_labels is None:
+            return None
+        if indices is not None:
+            raw_labels = raw_labels[indices]
+        counts = np.bincount(raw_labels, minlength=self.num_classes)
+        return torch.from_numpy(counts)
+
+    def _set_logit_adjustment(self, class_counts: Any) -> None:
+        """Prépare le vecteur tau * log(pi_c + eps) pour l'ajustement des logits en entraînement."""
+        if self.config.logit_adjust_tau == 0.0:
+            self.logit_adjustment = None
+            return
+        counts = torch.as_tensor(class_counts, dtype=torch.float32)
+        total = float(counts.sum().item())
+        if total <= 0.0:
+            self.logit_adjustment = None
+            return
+        priors = counts / total
+        adj = torch.zeros_like(priors)
+        present = counts > 0
+        adj[present] = self.config.logit_adjust_tau * torch.log(priors[present] + 1e-12)
+        self.logit_adjustment = adj.to(device=self.ctx.device, dtype=torch.float32).view(1, -1)
+
+    @staticmethod
+    def _release_loader_workers(loader: Any) -> None:
+        """Arrête explicitement les workers persistants d'un DataLoader pour libérer la RAM CPU."""
+        raw_loader = getattr(loader, "loader", loader)
+        iterator = getattr(raw_loader, "_iterator", None)
+        if iterator is not None and hasattr(iterator, "_shutdown_workers"):
+            iterator._shutdown_workers()
+            raw_loader._iterator = None
+        gc.collect()
 
     def _autocast_ctx(self):
         """Retourne le contexte AMP en bfloat16 (si supporté) ou float16."""
@@ -182,7 +244,8 @@ class MarineTrainer(BaseTrainer):
 
         with self._autocast_ctx():
             logits = self.model(images)
-            loss = self.criterion(logits, labels)
+            loss_logits = logits + self.logit_adjustment if self.logit_adjustment is not None else logits
+            loss = self.criterion(loss_logits, labels)
 
         if self.scaler.is_enabled():
             prev_step_count = getattr(self.optimizer, "_step_count", 0)
@@ -297,6 +360,13 @@ class MarineTrainer(BaseTrainer):
         start_epoch = 1
         best_f1 = -1.0
 
+        if self.logit_adjustment is None and self.config.logit_adjust_tau != 0.0:
+            counts = self._extract_class_counts(train_loader.dataset)
+            if counts is not None:
+                self._set_logit_adjustment(counts)
+                if self.ctx.is_main_process and self.logit_adjustment is not None:
+                    print(f"Logit-Adjusted CE activé (tau={self.config.logit_adjust_tau})")
+
         # Le planificateur doit exister avant toute reprise afin de restaurer son compteur de pas
         self.scheduler = self._build_scheduler(steps_per_epoch=len(train_loader))
 
@@ -321,15 +391,9 @@ class MarineTrainer(BaseTrainer):
             for epoch in range(start_epoch, self.config.epochs + 1):
                 t0 = time.perf_counter()
                 train_m = self.train_epoch(train_loader, epoch)
-                val_m = self.validate(val_loader)
-                current_lr = self.optimizer.param_groups[0]["lr"]
-                elapsed = time.perf_counter() - t0
 
+                # Sauvegarde immédiate de *_last.pt avant la validation pour sécuriser l'epoch entraînée
                 if self.ctx.is_main_process:
-                    is_best = val_m.macro_f1 > best_f1
-                    if is_best:
-                        best_f1 = val_m.macro_f1
-
                     self.ckpt_manager.save(
                         model=self.model,
                         optimizer=self.optimizer,
@@ -337,20 +401,56 @@ class MarineTrainer(BaseTrainer):
                         scaler=self.scaler,
                         epoch=epoch,
                         best_metric=best_f1,
-                        val_metrics=val_m,
-                        is_best=is_best,
+                        val_metrics=None,
+                        is_best=False,
                     )
-                    self.logger.log_epoch(epoch, current_lr, elapsed, train_m, val_m)
 
-                    print(
-                        f"Epoch {epoch:02d}/{self.config.epochs:02d} ({elapsed:.1f}s) | "
-                        f"Perte Train : {train_m.loss:.4f} Acc : {train_m.top1_acc:.2%} | "
-                        f"Perte Val : {val_m.loss:.4f} Acc : {val_m.top1_acc:.2%} Macro-F1 : {val_m.macro_f1:.4f}"
-                    )
-                    if is_best:
+                should_validate = (epoch % max(1, self.config.val_every) == 0) or (epoch == self.config.epochs)
+                if should_validate:
+                    # Libère les workers d'entraînement avant d'allouer ceux de validation (limite 30 Go RAM)
+                    self._release_loader_workers(train_loader)
+                    val_m = self.validate(val_loader)
+                    self._release_loader_workers(val_loader)
+                    current_lr = self.optimizer.param_groups[0]["lr"]
+                    elapsed = time.perf_counter() - t0
+
+                    if self.ctx.is_main_process:
+                        is_best = val_m.macro_f1 > best_f1
+                        if is_best:
+                            best_f1 = val_m.macro_f1
+
+                        self.ckpt_manager.save(
+                            model=self.model,
+                            optimizer=self.optimizer,
+                            scheduler=self.scheduler,
+                            scaler=self.scaler,
+                            epoch=epoch,
+                            best_metric=best_f1,
+                            val_metrics=val_m,
+                            is_best=is_best,
+                        )
+                        self.logger.log_epoch(epoch, current_lr, elapsed, train_m, val_m)
+
                         print(
-                            f"  -> Nouveau meilleur checkpoint enregistré ({self.ckpt_manager.best_path}) | "
-                            f"Macro-F1={best_f1:.4f}"
+                            f"Epoch {epoch:02d}/{self.config.epochs:02d} ({elapsed:.1f}s) | "
+                            f"Perte Train : {train_m.loss:.4f} Acc : {train_m.top1_acc:.2%} | "
+                            f"Perte Val : {val_m.loss:.4f} Acc : {val_m.top1_acc:.2%} Macro-F1 : {val_m.macro_f1:.4f}"
+                        )
+                        if is_best:
+                            print(
+                                f"  -> Nouveau meilleur checkpoint enregistré ({self.ckpt_manager.best_path}) | "
+                                f"Macro-F1={best_f1:.4f}"
+                            )
+                else:
+                    current_lr = self.optimizer.param_groups[0]["lr"]
+                    elapsed = time.perf_counter() - t0
+                    if self.ctx.is_main_process:
+                        empty_val = EpochMetrics(loss=float("nan"), top1_acc=0.0, macro_f1=0.0)
+                        self.logger.log_epoch(epoch, current_lr, elapsed, train_m, empty_val)
+                        print(
+                            f"Epoch {epoch:02d}/{self.config.epochs:02d} ({elapsed:.1f}s) | "
+                            f"Perte Train : {train_m.loss:.4f} Acc : {train_m.top1_acc:.2%} | "
+                            f"Validation différée (val_every={self.config.val_every})"
                         )
 
                 self.ctx.barrier()

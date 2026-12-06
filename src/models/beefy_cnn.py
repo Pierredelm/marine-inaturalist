@@ -20,6 +20,7 @@ class ModelConfig:
     in_channels: int = 3
     base_channels: int = 96
     dropout: float = 0.1
+    drop_path_rate: float = 0.15
 
     @classmethod
     def from_dict(cls, cfg: dict[str, Any]) -> ModelConfig:
@@ -32,6 +33,7 @@ class ModelConfig:
             in_channels=int(model_cfg.get("in_channels", 3)),
             base_channels=int(model_cfg.get("base_channels", 96)),
             dropout=float(model_cfg.get("dropout", 0.1)),
+            drop_path_rate=float(model_cfg.get("drop_path_rate", 0.15)),
         )
 
 
@@ -49,10 +51,29 @@ class LayerNorm2d(nn.Module):
         return x.permute(0, 3, 1, 2)
 
 
+class DropPath(nn.Module):
+    """Stochastic Depth (DropPath) par échantillon sur la branche résiduelle."""
+
+    def __init__(self, drop_prob: float = 0.0) -> None:
+        super().__init__()
+        self.drop_prob = float(drop_prob)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Désactive aléatoirement la branche résiduelle par échantillon durant l'entraînement."""
+        if self.drop_prob == 0.0 or not self.training:
+            return x
+        keep_prob = 1.0 - self.drop_prob
+        shape = (x.shape[0],) + (1,) * (x.ndim - 1)
+        random_tensor = x.new_empty(shape).bernoulli_(keep_prob)
+        if keep_prob > 0.0:
+            random_tensor.div_(keep_prob)
+        return x * random_tensor
+
+
 class ConvNeXtBlock(nn.Module):
     """Bloc résiduel à convolution séparable en profondeur (7x7) et goulot inversé (1x1)."""
 
-    def __init__(self, dim: int) -> None:
+    def __init__(self, dim: int, drop_path: float = 0.0) -> None:
         super().__init__()
         layers: list[nn.Module] = [
             nn.Conv2d(dim, dim, kernel_size=7, padding=3, groups=dim),  # groups=dim : convolution canal par canal
@@ -62,17 +83,50 @@ class ConvNeXtBlock(nn.Module):
             nn.Conv2d(dim * 4, dim, kernel_size=1),
         ]
         self.block = nn.Sequential(*layers)
-        self.gamma = nn.Parameter(1e-6 * torch.ones(1, dim, 1, 1))  # LayerScale pour stabiliser le début d'entraînement
+        self.gamma = nn.Parameter(1e-6 * torch.ones(dim))  # LayerScale 1D (sans weight_decay) pour stabiliser le début d'entraînement
+        self.drop_path = DropPath(drop_path) if drop_path > 0.0 else nn.Identity()
+
+    def _load_from_state_dict(
+        self,
+        state_dict: dict[str, Any],
+        prefix: str,
+        local_metadata: dict[str, Any],
+        strict: bool,
+        missing_keys: list[str],
+        unexpected_keys: list[str],
+        error_msgs: list[str],
+    ) -> None:
+        """Convertit automatiquement un ancien gamma 4D (1, dim, 1, 1) en 1D (dim,) au chargement."""
+        gamma_key = f"{prefix}gamma"
+        if gamma_key in state_dict and state_dict[gamma_key].ndim == 4:
+            state_dict[gamma_key] = state_dict[gamma_key].view(-1)
+        super()._load_from_state_dict(
+            state_dict,
+            prefix,
+            local_metadata,
+            strict,
+            missing_keys,
+            unexpected_keys,
+            error_msgs,
+        )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Applique la transformation résiduelle modulée par LayerScale."""
-        return x + self.gamma * self.block(x)
+        """Applique la transformation résiduelle modulée par LayerScale et DropPath."""
+        residual = self.gamma.view(1, -1, 1, 1) * self.block(x)
+        return x + self.drop_path(residual)
 
 
 class ConvNeXtStage(nn.Module):
     """Étage ConvNeXt combinant un sous-échantillonnage optionnel et une pile de blocs résiduels."""
 
-    def __init__(self, in_ch: int, out_ch: int, num_blocks: int, downsample: bool = True) -> None:
+    def __init__(
+        self,
+        in_ch: int,
+        out_ch: int,
+        num_blocks: int,
+        downsample: bool = True,
+        drop_path_rates: list[float] | None = None,
+    ) -> None:
         super().__init__()
         layers: list[nn.Module] = []
 
@@ -83,8 +137,9 @@ class ConvNeXtStage(nn.Module):
                     nn.Conv2d(in_ch, out_ch, kernel_size=2, stride=2),  # Réduction spatiale H et W par un facteur 2
                 ]
             )
-        for _ in range(num_blocks):
-            layers.append(ConvNeXtBlock(dim=out_ch))
+        rates = drop_path_rates or [0.0] * num_blocks
+        for i in range(num_blocks):
+            layers.append(ConvNeXtBlock(dim=out_ch, drop_path=rates[i]))
         self.block = nn.Sequential(*layers)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -99,6 +154,8 @@ class ConvoResClassifier(BaseVisionClassifier):
     def __init__(self, config: ModelConfig) -> None:
         super().__init__(config)
         c = config.base_channels  # 96 canaux par défaut
+        depths = [3, 3, 9, 3]
+        dp_rates = torch.linspace(0.0, config.drop_path_rate, sum(depths)).tolist()
 
         # Découpage initial en patchs non chevauchants 4x4 (224 -> 56)
         self.stem = nn.Sequential(
@@ -108,10 +165,10 @@ class ConvoResClassifier(BaseVisionClassifier):
 
         # Empilement hiérarchique des 4 étages (56 -> 28 -> 14 -> 7)
         self.encoder = nn.Sequential(
-            ConvNeXtStage(c, c, num_blocks=3, downsample=False),
-            ConvNeXtStage(c, c * 2, num_blocks=3, downsample=True),
-            ConvNeXtStage(c * 2, c * 4, num_blocks=9, downsample=True),
-            ConvNeXtStage(c * 4, c * 8, num_blocks=3, downsample=True),
+            ConvNeXtStage(c, c, num_blocks=depths[0], downsample=False, drop_path_rates=dp_rates[0:3]),
+            ConvNeXtStage(c, c * 2, num_blocks=depths[1], downsample=True, drop_path_rates=dp_rates[3:6]),
+            ConvNeXtStage(c * 2, c * 4, num_blocks=depths[2], downsample=True, drop_path_rates=dp_rates[6:15]),
+            ConvNeXtStage(c * 4, c * 8, num_blocks=depths[3], downsample=True, drop_path_rates=dp_rates[15:18]),
         )
 
         # Moyenne spatiale globale (H, W), normalisation et projection linéaire finale
