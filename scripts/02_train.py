@@ -134,6 +134,7 @@ class ExperimentRunner:
         if args.epochs is not None:
             train_cfg = replace(train_cfg, epochs=args.epochs)
         self.train_cfg = train_cfg
+        self.use_cuda_prefetcher = bool(self.raw_cfg.get("train", {}).get("use_cuda_prefetcher", False))
 
     def run(self) -> None:
         """Initialise le contexte matériel et exécute l'apprentissage complet."""
@@ -163,7 +164,7 @@ class ExperimentRunner:
             if detected_num_classes is not None:
                 self.raw_cfg.setdefault("data", {})["num_classes"] = detected_num_classes
 
-            if ctx.device.type == "cuda":
+            if ctx.device.type == "cuda" and self.use_cuda_prefetcher:
                 train_loader = CudaPrefetcher(train_loader, ctx.device, self.train_cfg.channels_last)
                 val_loader = CudaPrefetcher(val_loader, ctx.device, self.train_cfg.channels_last)
 

@@ -244,8 +244,12 @@ class MarineTrainer(BaseTrainer):
 
         with self._autocast_ctx():
             logits = self.model(images)
-            loss_logits = logits + self.logit_adjustment if self.logit_adjustment is not None else logits
-            loss = self.criterion(loss_logits, labels)
+
+        # Calcul de la perte en FP32 pour éviter tout Inf/NaN en BF16/FP16 sur log_softmax
+        loss_logits = logits.float()
+        if self.logit_adjustment is not None:
+            loss_logits = loss_logits + self.logit_adjustment
+        loss = self.criterion(loss_logits, labels)
 
         if self.scaler.is_enabled():
             prev_step_count = getattr(self.optimizer, "_step_count", 0)
@@ -263,6 +267,8 @@ class MarineTrainer(BaseTrainer):
             step_executed = math.isfinite(gn_val) and bool(torch.isfinite(loss).item())
             if step_executed:
                 self.optimizer.step()
+            else:
+                self.optimizer.zero_grad(set_to_none=True)
 
         if not step_executed:
             self.skipped_steps += 1
@@ -335,7 +341,7 @@ class MarineTrainer(BaseTrainer):
             images, labels = self._to_device_batch(images, labels)
             with self._autocast_ctx():
                 logits = self.model(images)
-                loss = self.criterion(logits, labels)
+            loss = self.criterion(logits.float(), labels)
             val_loss += loss.detach().float()
             val_batches += 1
             self.tracker.update(logits, labels, 0.0)

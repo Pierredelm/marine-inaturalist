@@ -25,11 +25,12 @@ model:
 train:
   epochs: 25
   val_every: 2
-  batch_size: 192
-  num_workers: 4
+  batch_size: 128          # Marge de sécurité VRAM (~7.2 Go / 15.5 Go sur RTX 5080 et 24 Go sur RTX 3090)
+  num_workers: 2           # 2 workers x 8 threads NFS = 16 flux parallèles sans saturation RAM CPU
   prefetch_factor: 2
+  use_cuda_prefetcher: false  # Évite le second pool mémoire CUDA sur stream secondaire (fragmentation VRAM)
   channels_last: true
-  lr: 6.0e-4
+  lr: 5.0e-4
   warmup_epochs: 1.0
   min_lr_ratio: 0.01
   weight_decay: 0.05

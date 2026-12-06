@@ -246,7 +246,7 @@ class ClusterImageFolderDataset(Dataset):
         samples: list[tuple[str, int]] | None = None,
         transform: A.Compose | None = None,
         decode_min_side: int = 224,
-        io_threads: int = 16,
+        io_threads: int = 8,
         paths_buf: np.ndarray | None = None,
         offsets: np.ndarray | None = None,
         labels: np.ndarray | None = None,
