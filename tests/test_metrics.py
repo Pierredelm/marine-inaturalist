@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 import torch
 
-from src.training.metrics import ClassificationMetricTracker
+from torchtmpl.metrics import ClassificationMetricTracker
 
 
 def _logits_for(predictions: list[int], num_classes: int = 3) -> torch.Tensor:

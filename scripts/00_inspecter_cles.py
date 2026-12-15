@@ -11,7 +11,7 @@ import urllib.request
 import numpy as np
 from PIL import Image
 
-from src.utils.config import load_config
+from torchtmpl.config import load_config
 
 
 def inspect_keys_file(keys_path: Path) -> tuple[str, str, str] | None:

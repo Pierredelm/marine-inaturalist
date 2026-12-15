@@ -2,22 +2,23 @@
 requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
+# Structure imposée par le template du cours (https://github.com/jeremyfix/pytorch_template_code) :
+# un paquet `torchtmpl` sous src/, lancé avec `python -m torchtmpl.main <config|run_dir> <train|test>`.
 [project]
-name = "marine-inaturalist"
-version = "0.2.0"
-description = "Classification d'images d'espèces marines (Marine iNaturalist) avec PyTorch"
+name = "torchtmpl"
+version = "0.3.0"
+description = "Classification d'images d'espèces marines (challenge 3MD4040 iNaturalist) avec PyTorch"
 requires-python = ">=3.10"
 dependencies = [
     "torch",
     "torchvision",
+    "torchinfo",
     "albumentations",
     "pyyaml",
     "tqdm",
     "pillow",
     "numpy",
     "matplotlib",
-    "kaggle",
-    "six",
 ]
 
 [project.optional-dependencies]
@@ -27,11 +28,13 @@ dev = [
 ]
 
 [tool.setuptools.packages.find]
-include = ["src*", "torchtmpl*"]
+where = ["src"]
+include = ["torchtmpl*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["."]
+# "src" permet de lancer pytest sans installation ; "." rend importables tests.* et scripts.*
+pythonpath = ["src", "."]
 addopts = "-ra"
 markers = [
     "slow: tests d'entraînement de bout en bout (quelques dizaines de secondes sur CPU)",

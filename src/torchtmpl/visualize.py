@@ -98,7 +98,7 @@ class CurvePlotter:
 
 
 if __name__ == "__main__":
-    from src.utils.config import load_config
+    from torchtmpl.config import load_config
 
     cfg = load_config()
     saved_img = CurvePlotter(cfg["paths"]["logs_dir"]).plot()

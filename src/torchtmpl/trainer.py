@@ -12,16 +12,16 @@ from typing import Any
 
 import numpy as np
 import torch
-import torch.nn as nn
 from torch.utils.data import DataLoader, Subset
 from torch.utils.data.distributed import DistributedSampler
 from tqdm import tqdm
 
-from src.models import BaseVisionClassifier
-from src.training.metrics import ClassificationMetricTracker, EpochMetrics
-from src.utils.checkpoint import CheckpointManager
-from src.utils.device import DeviceContext, wrap_model_for_device
-from src.utils.logger import ExperimentLogger
+from torchtmpl.models import BaseVisionClassifier
+from torchtmpl.optim import get_loss, get_optimizer, get_scheduler
+from torchtmpl.metrics import ClassificationMetricTracker, EpochMetrics
+from torchtmpl.checkpoint import CheckpointManager
+from torchtmpl.device import DeviceContext, wrap_model_for_device
+from torchtmpl.logger import ExperimentLogger
 
 
 @dataclass(frozen=True)
@@ -113,8 +113,8 @@ class MarineTrainer(BaseTrainer):
         class_counts: Any | None = None,
     ) -> None:
         super().__init__(model, config, device_ctx)
-        self.criterion = nn.CrossEntropyLoss(label_smoothing=config.label_smoothing)
-        self.optimizer = torch.optim.AdamW(self._build_param_groups(), lr=config.lr)
+        self.criterion = get_loss(config.label_smoothing)
+        self.optimizer = get_optimizer(self.model, config.lr, config.weight_decay)
         self.scheduler: torch.optim.lr_scheduler.LRScheduler | None = None
         self.logit_adjustment: torch.Tensor | None = None
         if class_counts is not None:
@@ -155,7 +155,9 @@ class MarineTrainer(BaseTrainer):
         elif hasattr(ds, "targets") and ds.targets is not None:
             raw_labels = np.asarray(ds.targets, dtype=np.int64)
         elif hasattr(ds, "samples") and ds.samples is not None:
-            raw_labels = np.asarray([int(item[1]) for item in ds.samples], dtype=np.int64)
+            raw_labels = np.asarray(
+                [int(item.label if hasattr(item, "label") else item[1]) for item in ds.samples], dtype=np.int64
+            )
 
         if raw_labels is None:
             return None
@@ -196,32 +198,10 @@ class MarineTrainer(BaseTrainer):
             return torch.amp.autocast("cuda", dtype=self.amp_dtype, enabled=True)
         return self.ctx.autocast()
 
-    def _build_param_groups(self) -> list[dict[str, Any]]:
-        """Sépare les paramètres 2D+ (avec weight_decay) des biais et normalisations 1D (sans weight_decay)."""
-        decay: list[nn.Parameter] = []
-        no_decay: list[nn.Parameter] = []
-        for p in self.model.parameters():
-            if not p.requires_grad:
-                continue
-            (no_decay if p.ndim < 2 else decay).append(p)
-        return [
-            {"params": decay, "weight_decay": self.config.weight_decay},
-            {"params": no_decay, "weight_decay": 0.0},
-        ]
-
     def _build_scheduler(self, steps_per_epoch: int) -> torch.optim.lr_scheduler.LRScheduler:
-        """Construit un planificateur à montée linéaire (warmup) suivie d'une décroissance en cosinus."""
-        total_steps = max(1, self.config.epochs * steps_per_epoch)
-        warmup_steps = int(self.config.warmup_epochs * steps_per_epoch)
-        floor = self.config.min_lr_ratio
-
-        def lr_lambda(step: int) -> float:
-            if warmup_steps > 0 and step < warmup_steps:
-                return (step + 1) / warmup_steps
-            progress = min(1.0, (step - warmup_steps) / max(1, total_steps - warmup_steps))
-            return floor + (1.0 - floor) * 0.5 * (1.0 + math.cos(math.pi * progress))
-
-        return torch.optim.lr_scheduler.LambdaLR(self.optimizer, lr_lambda)
+        """Warmup linéaire puis cosinus (voir optim.get_scheduler)."""
+        c = self.config
+        return get_scheduler(self.optimizer, c.epochs, steps_per_epoch, c.warmup_epochs, c.min_lr_ratio)
 
     def _to_device_batch(self, images: torch.Tensor, labels: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Transfère un lot d'images et d'étiquettes vers le périphérique cible si nécessaire."""

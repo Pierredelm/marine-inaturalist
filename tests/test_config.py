@@ -6,8 +6,8 @@ from pathlib import Path
 
 import pytest
 
-from src.models import get_model_name, list_registered_models
-from src.utils.config import load_config
+from torchtmpl.models import get_model_name, list_registered_models
+from torchtmpl.config import load_config
 
 CONFIGS = sorted((Path(__file__).resolve().parent.parent / "configs").glob("*.yaml"))
 

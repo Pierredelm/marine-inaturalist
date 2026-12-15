@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 import torch
 
-from src.models import build_model, list_registered_models
+from torchtmpl.models import build_model, list_registered_models
 
 NUM_CLASSES = 5
 

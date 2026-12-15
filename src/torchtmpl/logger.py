@@ -7,7 +7,7 @@ from datetime import datetime
 from pathlib import Path
 import traceback
 
-from src.training.metrics import EpochMetrics
+from torchtmpl.metrics import EpochMetrics
 
 
 class ExperimentLogger:

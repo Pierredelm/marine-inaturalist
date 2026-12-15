@@ -7,8 +7,8 @@ from pathlib import Path
 
 import numpy as np
 
-from src.data.dataset import MarineSpeciesDataset
-from src.data.transforms import MarineTransformBuilder, TransformConfig
+from torchtmpl.data import MarineSpeciesDataset
+from torchtmpl.transforms import MarineTransformBuilder, TransformConfig
 
 
 def test_item_has_expected_shape_and_label(fake_dataset: Path) -> None:
