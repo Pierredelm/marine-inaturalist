@@ -50,8 +50,18 @@ class PretrainedClassifier(BaseVisionClassifier):
             drop_path_rate=config.drop_path_rate,
         )
 
+        # le pipeline normalise avec les stats ImageNet ; certains backbones (EfficientNetV2 "tf_") attendent
+        # mean=std=0.5 : on convertit ici, sans rien changer au reste du code
+        cfg = self.net.pretrained_cfg
+        mean_in = torch.tensor((0.485, 0.456, 0.406)).view(1, 3, 1, 1)
+        std_in = torch.tensor((0.229, 0.224, 0.225)).view(1, 3, 1, 1)
+        mean_m = torch.tensor(cfg.get("mean", (0.485, 0.456, 0.406))).view(1, 3, 1, 1)
+        std_m = torch.tensor(cfg.get("std", (0.229, 0.224, 0.225))).view(1, 3, 1, 1)
+        self.register_buffer("in_scale", std_in / std_m, persistent=False)
+        self.register_buffer("in_shift", (mean_in - mean_m) / std_m, persistent=False)
+
     def init_weights(self) -> None:
         pass  # poids chargés par timm
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.net(x)
+        return self.net(x * self.in_scale + self.in_shift)

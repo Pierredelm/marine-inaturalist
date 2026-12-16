@@ -6,7 +6,7 @@ import subprocess
 import tempfile
 
 
-def makejob(commit_id, configpath, nruns, partition, walltime, extra_args):
+def makejob(commit_id, configpath, nruns, partition, walltime, extra_args, mode="train"):
     return f"""#!/bin/bash
 
 #SBATCH --job-name=marine-inaturalist
@@ -49,7 +49,7 @@ python -m pip install .
 ln -s "${{current_dir}}/dce_outputs" "$TMPDIR/code/dce_outputs"
 
 echo "Training"
-python -m torchtmpl.main {configpath} train --cluster {extra_args}
+python -m torchtmpl.main {configpath} {mode} --cluster {extra_args}
 
 if [[ $? != 0 ]]; then
     exit -1
@@ -57,12 +57,15 @@ fi
 """
 
 
-def submit_job(job):
+def submit_job(job, dependency=None):
     os.makedirs("dce_outputs/slurm", exist_ok=True)
     sbatch_path = os.path.join("dce_outputs", "job.sbatch")
     with open(sbatch_path, "w") as fp:
         fp.write(job)
-    os.system(f"sbatch {sbatch_path}")
+    cmd = ["sbatch", "--parsable"] + ([f"--dependency={dependency}"] if dependency else []) + [sbatch_path]
+    job_id = subprocess.check_output(cmd).decode().strip().split(";")[0]
+    print(f"Job soumis : {job_id}")
+    return job_id
 
 
 # Ensure all the modified files have been staged and commited
@@ -95,18 +98,24 @@ parser.add_argument("config")
 parser.add_argument("nruns", nargs="?", type=int, default=1)
 parser.add_argument("--partition", default="gpu_prod_long")
 parser.add_argument("--time", default="47:50:00", help="durée max du job (2 jours max sur gpu_prod_long)")
+parser.add_argument("--mode", choices=["train", "test"], default="train",
+                    help="test : config est alors un dossier de run, on génère le CSV Kaggle")
+parser.add_argument("--dependency", default=None, help="ex: afterany:225512 pour enchaîner après un job")
 args, extra = parser.parse_known_args()
 # tout ce qui n'est pas reconnu ici est passé à torchtmpl.main (ex: --max-samples 50000 --epochs 1)
 extra_args = " ".join(a for a in extra if a != "--")
 configpath = args.config
 nruns = args.nruns
 
-# Copy the config inside dce_outputs/ with absolute paths so everything stays in one folder
-os.makedirs("dce_outputs/configs", exist_ok=True)
-tmp_configfilepath = os.path.abspath(
-    tempfile.mkstemp(dir="./dce_outputs/configs", suffix="-config.yml")[1]
-)
-os.system(f"cp {configpath} {tmp_configfilepath}")
+if args.mode == "train":
+    # Copie de la config dans dce_outputs/ pour que le job garde la version soumise
+    os.makedirs("dce_outputs/configs", exist_ok=True)
+    configpath = os.path.abspath(tempfile.mkstemp(dir="./dce_outputs/configs", suffix="-config.yml")[1])
+    os.system(f"cp {args.config} {configpath}")
+else:
+    configpath = os.path.abspath(configpath)
 
-# Launch the batch jobs
-submit_job(makejob(commit_id, tmp_configfilepath, nruns, args.partition, args.time, extra_args))
+submit_job(
+    makejob(commit_id, configpath, nruns, args.partition, args.time, extra_args, args.mode),
+    dependency=args.dependency,
+)

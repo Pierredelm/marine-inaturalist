@@ -1,0 +1,41 @@
+# EfficientNetV2-M (ImageNet-21k puis 1k) : autre famille d'architecture, pour l'ensemble final.
+# Prévu pour 2 jobs enchaînés de 48 h avec --run-dir (le 2e reprend le 1er).
+
+paths:
+  data_root: "/mounts/datasets/datasets/2026-iNaturalist"
+  images_dir: "/mounts/datasets/datasets/2026-iNaturalist/train"
+  manifests_dir: "dce_outputs/logs"
+  checkpoints_dir: "dce_outputs/checkpoints"
+  logs_dir: "dce_outputs/logs"
+  submissions_dir: "dce_outputs/submissions"
+
+data:
+  seed: 42
+  val_ratio: 0.05
+  image_size: 256
+  decode_min_side: 256
+  num_classes: 2185
+
+model:
+  name: "pretrained"
+  backbone: "tf_efficientnetv2_m.in21k_ft_in1k"
+  pretrained: true
+  dropout: 0.2
+  drop_path_rate: 0.2
+
+train:
+  epochs: 8
+  val_every: 1
+  batch_size: 64          
+  num_workers: 2
+  prefetch_factor: 2
+  use_cuda_prefetcher: false
+  channels_last: true
+  lr: 2.0e-4
+  warmup_epochs: 0.5
+  min_lr_ratio: 0.01
+  weight_decay: 0.05
+  label_smoothing: 0.0
+  logit_adjust_tau: 0.75
+  max_grad_norm: 1.0
+  use_amp: true
