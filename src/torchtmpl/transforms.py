@@ -85,7 +85,7 @@ class MarineTransformBuilder(BaseTransformBuilder):
 
 
 if __name__ == "__main__":
-    from src.utils.config import load_config
+    from torchtmpl.config import load_config
 
     raw_cfg = load_config()
     t_cfg = TransformConfig.from_dict(raw_cfg)

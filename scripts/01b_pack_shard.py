@@ -9,7 +9,7 @@ from pathlib import Path
 
 from tqdm import tqdm
 
-from src.utils.config import load_config
+from torchtmpl.config import load_config
 
 
 def _resolve_portable_image_path(raw_path: str, species: str, data_root: Path) -> Path:

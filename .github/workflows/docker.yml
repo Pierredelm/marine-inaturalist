@@ -22,4 +22,4 @@ jobs:
       - name: Construire l'image
         run: docker build -t marine-baseline .
       - name: Vérifier que le point d'entrée d'entraînement démarre
-        run: docker run --rm marine-baseline python -m scripts.02_train --help
+        run: docker run --rm marine-baseline python -m torchtmpl.main --help

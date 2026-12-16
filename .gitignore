@@ -23,3 +23,6 @@ __pycache__/
 # Caches des outils de test / lint
 .pytest_cache/
 .ruff_cache/
+
+# Paquet installé en mode éditable
+*.egg-info/

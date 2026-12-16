@@ -15,7 +15,7 @@ import urllib.request
 from PIL import Image
 from tqdm import tqdm
 
-from src.utils.config import load_config
+from torchtmpl.config import load_config
 
 
 def parse_keys_file(keys_path: Path) -> dict[str, list[tuple[str, str]]]:

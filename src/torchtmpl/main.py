@@ -12,31 +12,13 @@ os.environ.setdefault("MKL_NUM_THREADS", "1")
 os.environ.setdefault("OPENCV_FOR_THREADS_NUM", "1")
 
 import argparse
-import importlib.util
 from pathlib import Path
-import sys
-
-
-def _load_script_module(module_name: str, rel_path: str):
-    """Charge dynamiquement un script depuis scripts/ (ex: 02_train.py, 03_evaluate.py)."""
-    repo_root = Path(__file__).resolve().parent.parent
-    script_path = repo_root / rel_path
-    if not script_path.is_file():
-        raise FileNotFoundError(f"Script introuvable : {script_path}")
-
-    spec = importlib.util.spec_from_file_location(module_name, str(script_path))
-    if spec is None or spec.loader is None:
-        raise ImportError(f"Impossible de charger le module depuis {script_path}")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[module_name] = module
-    spec.loader.exec_module(module)
-    return module
 
 
 def main() -> None:
     """Analyse la commande template `<config> <train|test> [--cluster]` et lance le pipeline."""
     parser = argparse.ArgumentParser(description="Lanceur compatible SLURM pour marine-inaturalist.")
-    parser.add_argument("config", type=Path, help="Chemin vers le fichier YAML de configuration.")
+    parser.add_argument("config", type=Path, help="Fichier YAML de configuration, ou dossier de run logs/<modèle>_<i>/ (mode test).")
     parser.add_argument("mode", choices=["train", "test"], help="Mode d'exécution : train ou test.")
     parser.add_argument(
         "--cluster",
@@ -67,16 +49,22 @@ def main() -> None:
     args = parser.parse_args()
 
     if args.mode == "train":
-        train_mod = _load_script_module("train_entry", "scripts/02_train.py")
-        runner = train_mod.ExperimentRunner(args)
-        runner.run()
+        from torchtmpl.train import ExperimentRunner
+
+        ExperimentRunner(args).run()
     elif args.mode == "test":
-        eval_mod = _load_script_module("eval_entry", "scripts/03_evaluate.py")
-        cfg = eval_mod.load_config(args.config, data_root_override=args.data_root)
+        from torchtmpl import evaluate as eval_mod
+
+        run_dir = args.config if args.config.is_dir() else None
+        cfg = eval_mod.load_config(
+            run_dir / "config.yaml" if run_dir else args.config, data_root_override=args.data_root
+        )
+        if run_dir is not None:  # config = dossier de run : on y lit poids et class_to_idx.json
+            cfg["paths"]["logs_dir"] = cfg["paths"]["checkpoints_dir"] = str(run_dir.resolve())
         model_name = eval_mod.get_model_name(cfg)
         ckpt = args.checkpoint or (Path(cfg["paths"]["checkpoints_dir"]) / f"{model_name}_best.pt")
         submissions_dir = Path(cfg["paths"].get("submissions_dir", "dce_outputs/submissions"))
-        out_csv = args.output_csv or (submissions_dir / "submission.csv")
+        out_csv = args.output_csv or ((run_dir / "submission.csv") if run_dir else (submissions_dir / "submission.csv"))
         cols = tuple(c.strip() for c in args.csv_header.split(",")[:2])
         header = (cols[0], cols[1]) if len(cols) == 2 else ("id", "label")
 

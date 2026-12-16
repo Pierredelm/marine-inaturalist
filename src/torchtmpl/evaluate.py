@@ -26,11 +26,11 @@ import torch
 from torch.utils.data import DataLoader, Dataset
 from tqdm import tqdm
 
-from src.data.dataset import LoaderConfig, MarineSpeciesDataset, _worker_init_fn, create_dataloaders
-from src.data.transforms import MarineTransformBuilder, TransformConfig
-from src.models import build_model, get_model_name
-from src.utils.config import load_config
-from src.utils.device import cleanup_device, setup_device
+from torchtmpl.data import LoaderConfig, MarineSpeciesDataset, _worker_init_fn, create_dataloaders
+from torchtmpl.transforms import MarineTransformBuilder, TransformConfig
+from torchtmpl.models import build_model, get_model_name
+from torchtmpl.config import load_config
+from torchtmpl.device import cleanup_device, setup_device
 
 
 class UnlabeledImageDataset(Dataset):
@@ -94,6 +94,9 @@ class ModelEvaluator:
         with open(class_map_path, mode="r", encoding="utf-8") as f:
             class_to_idx: dict[str, int] = json.load(f)
         self.idx_to_class = {int(idx): name for name, idx in class_to_idx.items()}
+        # Garde-fou : un class_to_idx.json périmé (autre run, cache obsolète) fausserait silencieusement tous les labels
+        if sorted(self.idx_to_class) != list(range(len(self.idx_to_class))):
+            raise ValueError(f"class_to_idx.json invalide (indices non contigus) : {class_map_path}")
 
         if not checkpoint_path.exists():
             raise FileNotFoundError(f"Checkpoint introuvable : {checkpoint_path.resolve()}")
@@ -112,6 +115,12 @@ class ModelEvaluator:
 
         model = build_model(cfg, config_override=payload.get("model_config"))
         model = model.to(device=self.ctx.device, memory_format=self.memory_format)
+        n_model = model.config.num_classes
+        if n_model < len(self.idx_to_class):
+            raise ValueError(
+                f"Le modèle ne prédit que {n_model} classes alors que {class_map_path} en décrit {len(self.idx_to_class)} : "
+                "mapping de classes incohérent avec le checkpoint."
+            )
         model.load_state_dict(payload["model_state_dict"])
         model.eval()
         self.model = model

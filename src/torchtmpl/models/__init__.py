@@ -1,37 +1,14 @@
-"""Registre dynamique et interface commune des architectures de vision."""
+"""Registre dynamique des architectures : `build_model(cfg)` instancie le modèle désigné par `model.name`."""
 
 from __future__ import annotations
 
-from abc import ABC, abstractmethod
 from dataclasses import fields, is_dataclass
 import importlib
 from pathlib import Path
 import pkgutil
 from typing import Any, Callable
 
-import torch
-import torch.nn as nn
-
-
-class BaseVisionClassifier(nn.Module, ABC):
-    """Classe de base abstraite imposant le contrat de tous les classifieurs du projet."""
-
-    def __init__(self, config: Any) -> None:
-        super().__init__()
-        self.config = config
-
-    @abstractmethod
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Calcule les logits bruts de forme (B, num_classes) depuis un lot (B, C, H, W)."""
-
-    @abstractmethod
-    def init_weights(self) -> None:
-        """Initialise les poids du réseau depuis zéro (sans pré-entraînement externe)."""
-
-    @property
-    def num_trainable_params(self) -> int:
-        """Retourne le nombre total de paramètres entraînables du modèle."""
-        return sum(p.numel() for p in self.parameters() if p.requires_grad)
+from torchtmpl.models.base_models import BaseVisionClassifier
 
 
 # Registre global : nom_du_modele -> (ClasseModele, ClasseConfig)
@@ -94,10 +71,10 @@ def build_model(cfg: dict[str, Any], config_override: Any | None = None) -> Base
 
 
 def _auto_discover_models() -> None:
-    """Importe automatiquement tous les modules de src/models/ pour activer @register_model."""
+    """Importe automatiquement tous les modules de torchtmpl/models/ pour activer @register_model."""
     package_dir = Path(__file__).resolve().parent
     for module_info in pkgutil.iter_modules([str(package_dir)]):
-        if not module_info.name.startswith("_"):
+        if not module_info.name.startswith("_") and module_info.name != "base_models":
             importlib.import_module(f"{__name__}.{module_info.name}")
 
 

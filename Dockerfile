@@ -14,10 +14,11 @@ RUN python -c "import tomllib; print('\n'.join(tomllib.load(open('pyproject.toml
 COPY configs/ configs/
 COPY src/ src/
 COPY scripts/ scripts/
+RUN pip install --no-cache-dir --no-deps .
 
 # --data-root est facultatif : config.py lit cette variable pour relocaliser tous les dossiers
 ENV MARINE_DATA_ROOT=/data \
     NO_ALBUMENTATIONS_UPDATE=1 \
     PYTHONUNBUFFERED=1
 
-CMD ["python", "-m", "scripts.02_train", "--help"]
+CMD ["python", "-m", "torchtmpl.main", "--help"]

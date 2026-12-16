@@ -21,9 +21,9 @@ def test_one_epoch_runs_and_writes_outputs(fake_dataset: Path, config_name: str,
     command = [
         sys.executable,
         "-m",
-        "scripts.02_train",
-        "--config",
+        "torchtmpl.main",
         str(REPO_ROOT / "configs" / config_name),
+        "train",
         "--data-root",
         str(fake_dataset),
         "--epochs",
@@ -37,8 +37,35 @@ def test_one_epoch_runs_and_writes_outputs(fake_dataset: Path, config_name: str,
     result = subprocess.run(command, cwd=REPO_ROOT, env=env, capture_output=True, text=True, timeout=900)
 
     assert result.returncode == 0, f"STDOUT:\n{result.stdout[-3000:]}\nSTDERR:\n{result.stderr[-3000:]}"
-    assert (fake_dataset / "checkpoints" / f"{checkpoint_prefix}_last.pt").exists()
+    run_dir = fake_dataset / "logs" / f"{checkpoint_prefix}_0"  # un dossier unique par run (comme le template)
+    assert (run_dir / f"{checkpoint_prefix}_last.pt").exists()
+    assert (run_dir / "config.yaml").exists()
+    assert "Commit" in (run_dir / "summary.txt").read_text(encoding="utf-8")
 
-    metrics_lines = (fake_dataset / "logs" / "metrics.csv").read_text(encoding="utf-8").strip().splitlines()
+    metrics_lines = (run_dir / "metrics.csv").read_text(encoding="utf-8").strip().splitlines()
     assert len(metrics_lines) == 2  # en-tête + 1 epoch
-    assert not (fake_dataset / "logs" / "crash.log").exists()
+    assert not (run_dir / "crash.log").exists()
+
+
+@pytest.mark.slow
+def test_train_then_test_writes_kaggle_csv(fake_dataset: Path) -> None:
+    """Chaîne complète : train (1 epoch) puis test sur un dossier de run -> CSV `id,label` valide."""
+    env = {**os.environ, "CUDA_VISIBLE_DEVICES": ""}
+    cfg = str(REPO_ROOT / "configs" / "default.yaml")
+    common = ["--data-root", str(fake_dataset)]
+    train = [sys.executable, "-m", "torchtmpl.main", cfg, "train", *common,
+             "--epochs", "1", "--batch-size", "4", "--num-workers", "0"]
+    r = subprocess.run(train, cwd=REPO_ROOT, env=env, capture_output=True, text=True, timeout=900)
+    assert r.returncode == 0, r.stderr[-3000:]
+
+    run_dir = fake_dataset / "logs" / "cnn_rnn_0"
+    out_csv = run_dir / "submission.csv"
+    test = [sys.executable, "-m", "torchtmpl.main", str(run_dir), "test", *common,
+            "--checkpoint", str(run_dir / "cnn_rnn_best.pt"),
+            "--test-dir", str(fake_dataset / "images" / sorted(p.name for p in (fake_dataset / "images").iterdir())[0]),
+            "--output-csv", str(out_csv)]
+    r = subprocess.run(test, cwd=REPO_ROOT, env=env, capture_output=True, text=True, timeout=900)
+    assert r.returncode == 0, r.stderr[-3000:]
+    lines = out_csv.read_text(encoding="utf-8").strip().splitlines()
+    assert lines[0] == "id,label"
+    assert len(lines) == 1 + 6

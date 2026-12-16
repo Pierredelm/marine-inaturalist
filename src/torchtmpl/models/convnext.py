@@ -8,7 +8,7 @@ from typing import Any
 import torch
 import torch.nn as nn
 
-from src.models import BaseVisionClassifier, register_model
+from torchtmpl.models import BaseVisionClassifier, register_model
 
 
 @dataclass(frozen=True)
@@ -203,38 +203,3 @@ class ConvoResClassifier(BaseVisionClassifier):
             nn.init.trunc_normal_(classifier.weight, std=0.01)
             if classifier.bias is not None:
                 nn.init.zeros_(classifier.bias)
-
-
-if __name__ == "__main__":
-    from src.models import build_model, list_registered_models
-    from src.utils.device import setup_device
-
-    m_cfg = ModelConfig()
-    ctx = setup_device(use_amp=False)
-
-    assert m_cfg.name in list_registered_models(), f"{m_cfg.name} n'est pas enregistré dans src.models"
-    model = build_model({"model": {"name": m_cfg.name}}).to(ctx.device)
-
-    dummy_batch = torch.randn(8, 3, 224, 224, device=ctx.device)
-    logits = model(dummy_batch)
-    loss = logits.sum()
-    loss.backward()
-
-    stem_grad = model.stem[0].weight.grad
-    block_conv_grad = model.encoder[0].block[0].block[0].weight.grad
-    gamma_grad = model.encoder[0].block[0].gamma.grad
-    head_grad = model.head[-1].weight.grad
-
-    assert not torch.isnan(logits).any(), "Valeurs NaN détectées dans les logits !"
-    assert stem_grad is not None and stem_grad.abs().sum() > 0, "Gradients nuls dans stem !"
-    assert block_conv_grad is not None and block_conv_grad.abs().sum() > 0, "Gradients nuls dans conv !"
-    assert gamma_grad is not None and gamma_grad.abs().sum() > 0, "Gradient nul dans gamma !"
-    assert head_grad is not None and head_grad.abs().sum() > 0, "Gradient nul dans head !"
-
-    print(f"Modèles enregistrés     : {list_registered_models()}")
-    print(f"Configuration           : {m_cfg}")
-    print(f"Params entraînables     : {model.num_trainable_params:,}")
-    print(f"Sortie logits           : shape={tuple(logits.shape)}, dtype={logits.dtype}, std={logits.std().item():.4f}")
-    print(f"Gradient stem conv      : mean_abs={stem_grad.abs().mean().item():.6f}")
-    print(f"Gradient bloc conv      : mean_abs={block_conv_grad.abs().mean().item():.6f}")
-    print(f"Gradient LayerScale     : mean_abs={gamma_grad.abs().mean().item():.6f}")
