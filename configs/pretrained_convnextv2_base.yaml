@@ -1,0 +1,41 @@
+# ConvNeXt V2 Base (ImageNet-22k puis 1k), ~89M paramètres : la version plus grosse du run Tiny.
+# Prévu pour 2 jobs enchaînés de 48 h avec --run-dir (le 2e reprend le 1er).
+
+paths:
+  data_root: "/mounts/datasets/datasets/2026-iNaturalist"
+  images_dir: "/mounts/datasets/datasets/2026-iNaturalist/train"
+  manifests_dir: "dce_outputs/logs"
+  checkpoints_dir: "dce_outputs/checkpoints"
+  logs_dir: "dce_outputs/logs"
+  submissions_dir: "dce_outputs/submissions"
+
+data:
+  seed: 42
+  val_ratio: 0.05
+  image_size: 224
+  decode_min_side: 224
+  num_classes: 2185
+
+model:
+  name: "pretrained"
+  backbone: "convnextv2_base.fcmae_ft_in22k_in1k"
+  pretrained: true
+  dropout: 0.2
+  drop_path_rate: 0.2
+
+train:
+  epochs: 10
+  val_every: 1
+  batch_size: 64          # le Base ne tient pas en 128 sur une 3090 24 Go
+  num_workers: 2
+  prefetch_factor: 2
+  use_cuda_prefetcher: false
+  channels_last: true
+  lr: 1.0e-4              # moitié du Tiny : batch deux fois plus petit et modèle plus gros
+  warmup_epochs: 0.5
+  min_lr_ratio: 0.01
+  weight_decay: 0.05
+  label_smoothing: 0.0
+  logit_adjust_tau: 0.75
+  max_grad_norm: 1.0
+  use_amp: true

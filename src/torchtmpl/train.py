@@ -63,7 +63,16 @@ class ExperimentRunner:
         En DDP, le rang 0 choisit le dossier et le diffuse aux autres rangs.
         """
         base = Path(self.raw_cfg.get("paths", {}).get("logs_dir", "logs"))
-        run_dir = generate_unique_logpath(base, get_model_name(self.raw_cfg)) if ctx.is_main_process else None
+        forced = getattr(self.args, "run_dir", None)
+        if forced is not None:
+            run_dir = forced.resolve()
+            last = run_dir / f"{get_model_name(self.raw_cfg)}_last.pt"
+            if self.args.resume is None and last.exists():
+                self.args.resume = last  # job précédent coupé par la limite de temps : on reprend
+        elif ctx.is_main_process:
+            run_dir = generate_unique_logpath(base, get_model_name(self.raw_cfg))
+        else:
+            run_dir = None
         if ctx.is_distributed:
             box = [str(run_dir) if run_dir else None]
             torch.distributed.broadcast_object_list(box, src=0)

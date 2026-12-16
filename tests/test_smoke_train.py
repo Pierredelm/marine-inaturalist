@@ -69,3 +69,19 @@ def test_train_then_test_writes_kaggle_csv(fake_dataset: Path) -> None:
     lines = out_csv.read_text(encoding="utf-8").strip().splitlines()
     assert lines[0] == "id,label"
     assert len(lines) == 1 + 6
+
+
+@pytest.mark.slow
+def test_run_dir_resumes_previous_job(fake_dataset: Path) -> None:
+    """Deux jobs avec le même --run-dir : le second reprend le _last.pt du premier (jobs Slurm enchaînés)."""
+    env = {**os.environ, "CUDA_VISIBLE_DEVICES": ""}
+    run_dir = fake_dataset / "logs" / "chain"
+    base = [sys.executable, "-m", "torchtmpl.main", str(REPO_ROOT / "configs" / "default.yaml"), "train",
+            "--data-root", str(fake_dataset), "--batch-size", "4", "--num-workers", "0", "--run-dir", str(run_dir)]
+    for epochs in ("1", "2"):
+        r = subprocess.run([*base, "--epochs", epochs], cwd=REPO_ROOT, env=env, capture_output=True, text=True,
+                           timeout=900)
+        assert r.returncode == 0, r.stderr[-3000:]
+    assert "Reprise depuis" in r.stdout
+    lines = (run_dir / "metrics.csv").read_text(encoding="utf-8").strip().splitlines()
+    assert len(lines) == 3  # en-tête + epoch 1 (job 1) + epoch 2 (job 2)

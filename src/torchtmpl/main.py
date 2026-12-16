@@ -32,6 +32,12 @@ def main() -> None:
     parser.add_argument("--max-samples", type=int, default=None, help="Limite le nombre d'images (test rapide).")
     parser.add_argument("--resume", type=Path, default=None, help="Chemin vers un checkpoint *_last.pt.")
     parser.add_argument(
+        "--run-dir",
+        type=Path,
+        default=None,
+        help="Dossier de run imposé ; s'il contient déjà un *_last.pt, l'entraînement y reprend (jobs enchaînés).",
+    )
+    parser.add_argument(
         "--init-from",
         type=Path,
         default=None,
