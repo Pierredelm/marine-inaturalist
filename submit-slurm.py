@@ -1,20 +1,21 @@
 #!/usr/bin/python
 
+import argparse
 import os
-import sys
 import subprocess
 import tempfile
 
 
-def makejob(commit_id, configpath, nruns):
+def makejob(commit_id, configpath, nruns, partition, walltime, extra_args):
     return f"""#!/bin/bash
 
 #SBATCH --job-name=marine-inaturalist
 #SBATCH --nodes=1
-#SBATCH --partition=gpu_prod_long
-#SBATCH --time=16:00:00
-#SBATCH --exclude=sh00,sh[10-22],tx[00-16]
-#SBATCH --cpus-per-task=12
+#SBATCH --partition={partition}
+#SBATCH --time={walltime}
+# 1080Ti (sh10-16) et 3080 10 Go (sh00, sh17-19) exclus : on garde les 3090 24 Go
+#SBATCH --exclude=sh00,sh[10-19]
+#SBATCH --cpus-per-task=8
 #SBATCH --output=dce_outputs/slurm/slurm-%A_%a.out
 #SBATCH --error=dce_outputs/slurm/slurm-%A_%a.err
 #SBATCH --array=1-{nruns}
@@ -48,7 +49,7 @@ python -m pip install .
 ln -s "${{current_dir}}/dce_outputs" "$TMPDIR/code/dce_outputs"
 
 echo "Training"
-python -m torchtmpl.main {configpath} train --cluster
+python -m torchtmpl.main {configpath} train --cluster {extra_args}
 
 if [[ $? != 0 ]]; then
     exit -1
@@ -89,15 +90,16 @@ print(f"I will be using the commit id {commit_id}")
 # Ensure the single DCE output directory exists
 os.makedirs("dce_outputs/slurm", exist_ok=True)
 
-if len(sys.argv) not in [2, 3]:
-    print(f"Usage : {sys.argv[0]} config.yaml <nruns|1>")
-    sys.exit(-1)
-
-configpath = sys.argv[1]
-if len(sys.argv) == 2:
-    nruns = 1
-else:
-    nruns = int(sys.argv[2])
+parser = argparse.ArgumentParser(description="Soumet un entraînement sur le DCE")
+parser.add_argument("config")
+parser.add_argument("nruns", nargs="?", type=int, default=1)
+parser.add_argument("--partition", default="gpu_prod_long")
+parser.add_argument("--time", default="47:50:00", help="durée max du job (2 jours max sur gpu_prod_long)")
+args, extra = parser.parse_known_args()
+# tout ce qui n'est pas reconnu ici est passé à torchtmpl.main (ex: --max-samples 50000 --epochs 1)
+extra_args = " ".join(a for a in extra if a != "--")
+configpath = args.config
+nruns = args.nruns
 
 # Copy the config inside dce_outputs/ with absolute paths so everything stays in one folder
 os.makedirs("dce_outputs/configs", exist_ok=True)
@@ -107,4 +109,4 @@ tmp_configfilepath = os.path.abspath(
 os.system(f"cp {configpath} {tmp_configfilepath}")
 
 # Launch the batch jobs
-submit_job(makejob(commit_id, tmp_configfilepath, nruns))
+submit_job(makejob(commit_id, tmp_configfilepath, nruns, args.partition, args.time, extra_args))
