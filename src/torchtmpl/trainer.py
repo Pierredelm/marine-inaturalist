@@ -124,6 +124,8 @@ class MarineTrainer(BaseTrainer):
             config.use_amp
             and device_ctx.device.type == "cuda"
             and torch.cuda.is_bf16_supported()
+            # bf16 seulement émulé sur Turing (2080 Ti) : cuDNN n'y trouve pas de noyau conv -> fp16
+            and torch.cuda.get_device_capability(device_ctx.device)[0] >= 8
         )
         self.amp_dtype = torch.bfloat16 if self.use_bf16 else torch.float16
         self.scaler = (
