@@ -15,7 +15,7 @@ IMAGE_SIZE = 224
 
 
 def check_model(name: str) -> None:
-    model = build_model({"data": {"num_classes": NUM_CLASSES}, "model": {"name": name}})
+    model = build_model({"data": {"num_classes": NUM_CLASSES}, "model": {"name": name, "pretrained": False}})
     inputs = torch.randn(BATCH_SIZE, 3, IMAGE_SIZE, IMAGE_SIZE)
     logits = model(inputs)
     logits.sum().backward()

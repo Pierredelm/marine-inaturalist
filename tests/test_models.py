@@ -43,3 +43,10 @@ def test_unknown_model_name_raises_with_available_list() -> None:
 def test_unknown_rnn_type_raises() -> None:
     with pytest.raises(ValueError):
         build_model(_cfg("cnn_rnn", rnn_type="transformer", base_channels=8))
+
+
+def test_pretrained_wrapper_without_download() -> None:
+    model = build_model(_cfg("pretrained", pretrained=False)).eval()
+    with torch.no_grad():
+        out = model(torch.randn(2, 3, 64, 64))
+    assert out.shape == (2, 5)

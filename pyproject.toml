@@ -13,6 +13,7 @@ dependencies = [
     "torch",
     "torchvision",
     "torchinfo",
+    "timm",
     "albumentations",
     "pyyaml",
     "tqdm",

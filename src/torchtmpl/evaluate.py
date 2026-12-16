@@ -113,7 +113,10 @@ class ModelEvaluator:
         self.channels_last = bool(cfg.get("train", {}).get("channels_last", True)) and self.ctx.device.type == "cuda"
         self.memory_format = torch.channels_last if self.channels_last else torch.contiguous_format
 
-        model = build_model(cfg, config_override=payload.get("model_config"))
+        model_cfg = payload.get("model_config")
+        if isinstance(model_cfg, dict) and model_cfg.get("pretrained"):
+            model_cfg = {**model_cfg, "pretrained": False}  # les poids viennent du checkpoint, pas d'internet
+        model = build_model(cfg, config_override=model_cfg)
         model = model.to(device=self.ctx.device, memory_format=self.memory_format)
         n_model = model.config.num_classes
         if n_model < len(self.idx_to_class):
